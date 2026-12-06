@@ -1,0 +1,4 @@
+streamlit>=1.40
+nltk>=3.9
+wordfreq>=3.0
+lemminflect>=0.2

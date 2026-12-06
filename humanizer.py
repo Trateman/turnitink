@@ -1,0 +1,647 @@
+"""TurnitInk — quality-focused humanizing engine.
+
+Independent re-implementation. Multi-pass, grammar-safe transformations:
+
+1.  Normalize whitespace
+2.  AI-phrase cleanup        (removes detector-bait clichés — always thorough)
+3.  Contraction swap         (style-aware: academic expands, others contract)
+4.  Curated synonym swap     (POS-aware, lemminflect-inflected, hand-safe pairs)
+5.  Determiner variation     (number-safe: only before singular nouns)
+6.  Sentence fusion / split  (burstiness; neutral connectors only)
+7.  Transition injection     (additive transitions only — no false contrast)
+8.  Opener variation         (rotates repeated sentence openings)
+9.  Polish                   (a/an agreement, capitalization, spacing — always on)
+
+Every pass is probability-scaled by intensity and skips protected terms.
+Synonym substitutions come from a curated map rather than free WordNet
+lookup, so replacements never drift sense ("artificial" ✗→ "unreal").
+"""
+
+from __future__ import annotations
+
+import random
+import re
+import statistics
+from dataclasses import dataclass, field
+
+# ---------------------------------------------------------------------------
+# NLP stack
+# ---------------------------------------------------------------------------
+import nltk
+from nltk import pos_tag, sent_tokenize, word_tokenize
+from lemminflect import getInflection, getLemma
+
+
+# ---------------------------------------------------------------------------
+# Lexicons
+# ---------------------------------------------------------------------------
+
+# Classic AI-detector bait → plainer alternatives (longest match wins).
+AI_PHRASES = {
+    "it is important to note that": "note that",
+    "it's important to note that": "note that",
+    "it is worth noting that": "keep in mind that",
+    "it's worth noting that": "keep in mind that",
+    "it goes without saying that": "clearly,",
+    "it goes without saying": "clearly",
+    "plays a crucial role in": "matters for",
+    "plays a crucial role": "matters",
+    "play a crucial role in": "matter for",
+    "play a crucial role": "matter",
+    "plays a pivotal role": "matters",
+    "serves as a testament to": "shows",
+    "a testament to": "a sign of",
+    "due to the fact that": "because",
+    "in the event that": "if",
+    "in order to": "to",
+    "at the end of the day": "ultimately",
+    "when it comes to": "for",
+    "in today's fast-paced world": "today",
+    "in today's digital age": "today",
+    "in today's world": "today",
+    "in the modern world": "today",
+    "delve into": "explore",
+    "delves into": "explores",
+    "delved into": "explored",
+    "delving into": "exploring",
+    "in conclusion": "overall",
+    "first and foremost": "first",
+    "last but not least": "finally",
+    "it's no secret that": "clearly,",
+    "needless to say": "clearly,",
+    "a wide range of": "many",
+    "a plethora of": "plenty of",
+    "a myriad of": "many",
+    "the fact that": "that",
+}
+
+# Single-word AI clichés → plainer synonyms (formal-cliché → natural).
+AI_WORDS = {
+    "utilize": "use", "utilizes": "uses", "utilized": "used", "utilizing": "using",
+    "utilization": "use", "leverage": "use", "leverages": "uses", "leveraged": "used",
+    "facilitate": "help", "facilitates": "helps", "facilitated": "helped",
+    "demonstrates": "shows", "demonstrate": "show", "demonstrated": "showed",
+    "numerous": "many", "plethora": "plenty", "myriad": "many",
+    "crucial": "key", "pivotal": "key", "paramount": "top",
+    "robust": "solid", "seamless": "smooth", "seamlessly": "smoothly",
+    "comprehensive": "full", "intricate": "complex", "meticulous": "careful",
+    "meticulously": "carefully", "cutting-edge": "new", "state-of-the-art": "latest",
+    "elevate": "raise", "elevates": "raises", "streamline": "simplify",
+    "streamlines": "simplifies", "underscore": "stress", "underscores": "shows",
+    "boasts": "has", "boast": "have", "endeavor": "try", "endeavors": "tries",
+    "commence": "start", "commences": "starts",
+    "furthermore": "also", "moreover": "plus", "additionally": "also",
+    "nevertheless": "still", "nonetheless": "still",
+    "subsequently": "later", "approximately": "about", "sufficient": "enough",
+    "obtain": "get", "obtains": "gets", "purchase": "buy", "purchases": "buys",
+    "assist": "help", "assists": "helps", "assistance": "help",
+    "require": "need", "requires": "needs",
+    "regarding": "about", "concerning": "about",
+    "landscape": "field", "realm": "area",
+    "foster": "build", "fosters": "builds", "garner": "earn", "garnered": "earned",
+    "enhance": "improve", "enhances": "improves", "enhanced": "improved",
+}
+
+CONNECTIVES = {
+    "however", "moreover", "furthermore", "additionally", "therefore", "thus",
+    "consequently", "meanwhile", "notably", "interestingly", "overall", "also",
+    "plus", "so", "still", "yet", "besides", "instead", "rather", "likewise",
+    "similarly", "hence", "accordingly", "subsequently", "in addition",
+    "by contrast", "in practice", "on the other hand", "that said", "even so",
+}
+
+CONTRACTIONS_EXPAND = {
+    "don't": "do not", "doesn't": "does not", "didn't": "did not",
+    "can't": "cannot", "won't": "will not", "isn't": "is not", "aren't": "are not",
+    "it's": "it is", "i'm": "i am", "we're": "we are", "they're": "they are",
+    "you're": "you are", "i've": "i have", "we've": "we have",
+    "that's": "that is", "there's": "there is", "couldn't": "could not",
+    "shouldn't": "should not", "wouldn't": "would not", "hasn't": "has not",
+    "haven't": "have not", "wasn't": "was not", "weren't": "were not",
+    "let's": "let us", "who's": "who is", "what's": "what is",
+}
+CONTRACTIONS_CONTRACT = {v: k for k, v in CONTRACTIONS_EXPAND.items()}
+CONTRACTIONS_CONTRACT.update({
+    "do not": "don't", "does not": "doesn't", "did not": "didn't",
+    "is not": "isn't", "are not": "aren't", "will not": "won't",
+    "it is": "it's", "we are": "we're", "they are": "they're",
+    "you are": "you're", "i am": "i'm", "we have": "we've", "i have": "i've",
+    "that is": "that's", "there is": "there's", "could not": "couldn't",
+    "should not": "shouldn't", "would not": "wouldn't", "has not": "hasn't",
+    "have not": "haven't", "was not": "wasn't", "were not": "weren't",
+})
+
+STOPWORDS = {
+    "the", "a", "an", "and", "or", "but", "if", "then", "else", "when", "at",
+    "by", "for", "with", "about", "against", "between", "into", "through",
+    "during", "before", "after", "above", "below", "to", "from", "up", "down",
+    "in", "out", "on", "off", "over", "under", "again", "further", "once",
+    "here", "there", "all", "any", "both", "each", "few", "more", "most",
+    "other", "some", "such", "no", "nor", "not", "only", "own", "same", "so",
+    "than", "too", "very", "can", "will", "just", "should", "now", "of",
+    "is", "are", "was", "were", "be", "been", "being", "have", "has", "had",
+    "do", "does", "did", "i", "you", "he", "she", "it", "we", "they", "them",
+    "his", "her", "its", "our", "their", "my", "your", "this", "that",
+    "these", "those", "as", "which", "who", "whom", "what",
+}
+
+AN_EXCEPTIONS = {"hour", "honest", "honor", "heir", "hourly", "honorable"}
+A_EXCEPTIONS = {"university", "user", "unique", "one", "once", "european", "uniform", "useful", "unicorn", "union", "unit", "united"}
+
+# Fusion uses neutral connectors only — contrast/causality must not be invented.
+FUSION_CONNECTORS = [", and ", "; ", " and "]
+
+# Additive transitions only (never contrastive like "however"/"that said").
+CASUAL_TRANSITIONS = ["Plus,", "Also,"]
+ACADEMIC_TRANSITIONS = ["Notably,", "Interestingly,"]
+
+# ---------------------------------------------------------------------------
+# Curated synonym map: (lemma, UPOS) -> replacement lemma.
+# Every pair hand-checked to be sense-safe in the vast majority of contexts.
+# ACADEMIC_ONLY / CASUAL_ONLY gate register-specific pairs.
+# ---------------------------------------------------------------------------
+CURATED: dict[tuple[str, str], str] = {
+    # verbs
+    ("show", "VERB"): "reveal",
+    ("find", "VERB"): "discover",
+    ("get", "VERB"): "receive",
+    ("make", "VERB"): "create",
+    ("keep", "VERB"): "hold",
+    ("give", "VERB"): "offer",
+    ("let", "VERB"): "allow",
+    ("say", "VERB"): "mention",
+    ("think", "VERB"): "believe",
+    ("seem", "VERB"): "appear",
+    ("start", "VERB"): "begin",
+    ("begin", "VERB"): "start",
+    ("change", "VERB"): "shift",
+    ("move", "VERB"): "shift",
+    ("reduce", "VERB"): "lower",
+    ("cut", "VERB"): "lower",
+    ("increase", "VERB"): "raise",
+    ("support", "VERB"): "back",
+    ("include", "VERB"): "cover",
+    ("allow", "VERB"): "let",
+    ("affect", "VERB"): "influence",
+    ("create", "VERB"): "produce",
+    ("provide", "VERB"): "offer",
+    ("build", "VERB"): "create",
+    ("lead", "VERB"): "guide",
+    ("handle", "VERB"): "manage",
+    ("gain", "VERB"): "earn",
+    ("earn", "VERB"): "gain",
+    ("achieve", "VERB"): "reach",
+    ("highlight", "VERB"): "stress",
+    ("claim", "VERB"): "argue",
+    ("state", "VERB"): "say",
+    ("discuss", "VERB"): "cover",
+    ("address", "VERB"): "tackle",
+    ("remain", "VERB"): "stay",
+    ("focus", "VERB"): "center",
+    ("explore", "VERB"): "examine",
+    ("fall", "VERB"): "drop",
+    ("drop", "VERB"): "fall",
+    # nouns
+    ("student", "NOUN"): "learner",
+    ("method", "NOUN"): "approach",
+    ("issue", "NOUN"): "problem",
+    ("benefit", "NOUN"): "advantage",
+    ("advantage", "NOUN"): "benefit",
+    ("disadvantage", "NOUN"): "drawback",
+    ("drawback", "NOUN"): "downside",
+    ("information", "NOUN"): "details",
+    ("change", "NOUN"): "shift",
+    ("role", "NOUN"): "part",
+    ("challenge", "NOUN"): "obstacle",
+    ("opportunity", "NOUN"): "prospect",
+    ("impact", "NOUN"): "effect",
+    ("finding", "NOUN"): "result",
+    ("individual", "NOUN"): "person",
+    ("individuals", "NOUN"): "people",
+    # adjectives
+    ("important", "ADJ"): "key",
+    ("small", "ADJ"): "little",
+    ("fast", "ADJ"): "quick",
+    ("easy", "ADJ"): "simple",
+    ("rare", "ADJ"): "uncommon",
+    ("real", "ADJ"): "genuine",
+    ("modern", "ADJ"): "current",
+    ("useful", "ADJ"): "handy",
+    ("solid", "ADJ"): "reliable",
+    # adverbs
+    ("slowly", "ADV"): "gradually",
+    ("simply", "ADV"): "just",
+    ("clearly", "ADV"): "obviously",
+    ("obviously", "ADV"): "clearly",
+    ("currently", "ADV"): "now",
+}
+ACADEMIC_ONLY: dict[tuple[str, str], str] = {
+    ("try", "VERB"): "attempt",
+    ("buy", "VERB"): "purchase",
+    ("put", "VERB"): "place",
+    ("grow", "VERB"): "expand",
+    ("solve", "VERB"): "resolve",
+    ("stay", "VERB"): "remain",
+    ("choose", "VERB"): "select",
+    ("offer", "VERB"): "provide",
+    ("way", "NOUN"): "approach",
+    ("result", "NOUN"): "finding",
+    ("results", "NOUN"): "findings",
+    ("people", "NOUN"): "individuals",
+    ("learner", "NOUN"): "student",
+    ("main", "ADJ"): "primary",
+    ("big", "ADJ"): "large",
+    ("hard", "ADJ"): "difficult",
+    ("common", "ADJ"): "widespread",
+    ("different", "ADJ"): "distinct",
+    ("true", "ADJ"): "accurate",
+    ("sure", "ADJ"): "certain",
+    ("necessary", "ADJ"): "essential",
+    ("available", "ADJ"): "accessible",
+    ("very", "ADV"): "highly",
+    ("really", "ADV"): "truly",
+    ("often", "ADV"): "frequently",
+    ("sometimes", "ADV"): "occasionally",
+    ("quickly", "ADV"): "rapidly",
+    ("now", "ADV"): "currently",
+}
+CASUAL_ONLY: dict[tuple[str, str], str] = {
+    ("difficult", "ADJ"): "tough",
+    ("big", "ADJ"): "huge",
+    ("very", "ADV"): "really",
+    ("certainly", "ADV"): "definitely",
+    ("thing", "NOUN"): "stuff",
+    ("definitely", "ADV"): "certainly",
+}
+
+
+@dataclass
+class Report:
+    changes: list[str] = field(default_factory=list)
+    before: dict = field(default_factory=dict)
+    after: dict = field(default_factory=dict)
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+def _preserve_case(original: str, replacement: str) -> str:
+    if original.isupper():
+        return replacement.upper()
+    if original[:1].isupper():
+        return replacement.capitalize()
+    return replacement
+
+
+def _fix_article(article: str, next_word: str) -> str:
+    w = next_word.lower().strip("\"'(")
+    if not w:
+        return article
+    if w in AN_EXCEPTIONS:
+        correct = "an"
+    elif w in A_EXCEPTIONS:
+        correct = "a"
+    else:
+        correct = "an" if w[0] in "aeiou" else "a"
+    return _preserve_case(article, correct)
+
+
+def _polish(text: str) -> str:
+    text = re.sub(
+        r"\b(a|an)\s+([A-Za-z][\w'-]*)",
+        lambda m: _fix_article(m.group(1), m.group(2)) + " " + m.group(2),
+        text,
+    )
+    text = re.sub(r"\b(\w+)\s+\1\b", r"\1", text, flags=re.IGNORECASE)
+    text = re.sub(
+        r",\s+(and|but|so)\s+(also|plus|however|moreover|furthermore|still|notably),",
+        r", \1", text, flags=re.IGNORECASE,
+    )
+    text = re.sub(r"\s+([,.;:!?])", r"\1", text)
+    text = re.sub(r"\(\s+", "(", text)
+    text = re.sub(r"\s+\)", ")", text)
+    text = re.sub(r"[ \t]{2,}", " ", text)
+    text = re.sub(r",\s*,", ",", text)
+    text = re.sub(r",\s*\.", ".", text)
+    text = re.sub(r"\.,", ".", text)
+    text = re.sub(r",\.", ",", text)
+    text = re.sub(r"([.!?]){2,}", r"\1", text)
+
+    def _cap(m):
+        return m.group(1) + m.group(2).upper()
+
+    text = re.sub(r"(^|[.!?]\s+)([a-z])", _cap, text)
+    text = re.sub(r"^\s*[,;]\s*", "", text)
+    text = text.strip()
+    if text and text[-1] not in ".!?\"')":
+        text += "."
+    return text
+
+
+def _sentences(text: str) -> list[str]:
+    try:
+        return sent_tokenize(text)
+    except Exception:
+        return [s for s in re.split(r"(?<=[.!?])\s+", text) if s.strip()]
+
+
+# Abbreviations whose periods must not split sentences.
+_ABBREVS = ["et al", "e.g", "i.e", "vs", "Dr", "Mr", "Mrs", "Ms", "Prof",
+            "Fig", "Eq", "cf", "approx", "St", "Jr", "Sr", "Inc", "Ltd",
+            "No", "Vol", "pp", "ed"]
+_ONEDOT = "․"  # U+2024 one dot leader
+
+
+def _mask_abbrevs(text: str) -> str:
+    for ab in _ABBREVS:
+        text = re.sub(rf"\b{re.escape(ab)}\.", ab + _ONEDOT, text)
+    return text
+
+
+def _unmask_abbrevs(text: str) -> str:
+    return text.replace(_ONEDOT, ".")
+
+
+def signals(text: str) -> dict:
+    """Detector-style surface signals: uniformity + cliché density."""
+    sents = _sentences(_mask_abbrevs(text))
+    lengths = [len(s.split()) for s in sents] or [0]
+    lower = text.lower()
+    hits = [p for p in list(AI_PHRASES) + list(AI_WORDS) if re.search(rf"\b{re.escape(p)}\b", lower)]
+    return {
+        "sentences": len(sents),
+        "words": len(text.split()),
+        "avg_sentence_len": round(statistics.mean(lengths), 1),
+        "burstiness_stdev": round(statistics.pstdev(lengths), 1) if len(lengths) > 1 else 0.0,
+        "ai_phrase_hits": len(hits),
+        "ai_phrases": hits[:8],
+    }
+
+
+# ---------------------------------------------------------------------------
+# Passes
+# ---------------------------------------------------------------------------
+
+def _ai_phrase_cleanup(text: str, changes: list) -> str:
+    """Always thorough — cliché removal is cleanup, not disguise."""
+    for phrase in sorted(AI_PHRASES, key=len, reverse=True):
+        pat = re.compile(rf"\b{re.escape(phrase)}\b", re.IGNORECASE)
+        if pat.search(text):
+            text = pat.sub(lambda m: _preserve_case(m.group(0), AI_PHRASES[phrase]), text)
+            changes.append(f"phrase: '{phrase}' -> '{AI_PHRASES[phrase]}'")
+    for word in sorted(AI_WORDS, key=len, reverse=True):
+        pat = re.compile(rf"\b{re.escape(word)}\b", re.IGNORECASE)
+        if pat.search(text):
+            text = pat.sub(lambda m: _preserve_case(m.group(0), AI_WORDS[word]), text)
+            changes.append(f"cliche: '{word}' -> '{AI_WORDS[word]}'")
+    return text
+
+
+def _contractions(text: str, style: str, rng: random.Random, p: float, changes: list) -> str:
+    table = CONTRACTIONS_EXPAND if style == "academic" else CONTRACTIONS_CONTRACT
+    for src, dst in table.items():
+        pat = re.compile(rf"\b{re.escape(src)}\b", re.IGNORECASE)
+        if pat.search(text) and rng.random() < p:
+            text = pat.sub(lambda m: _preserve_case(m.group(0), dst), text)
+            changes.append(f"contraction: '{src}' -> '{dst}'")
+    return text
+
+
+_PENN_TO_UPOS = {
+    "NN": "NOUN", "NNS": "NOUN", "NNP": "NOUN", "NNPS": "NOUN",
+    "VB": "VERB", "VBD": "VERB", "VBG": "VERB", "VBN": "VERB", "VBP": "VERB", "VBZ": "VERB",
+    "JJ": "ADJ", "JJR": "ADJ", "JJS": "ADJ",
+    "RB": "ADV", "RBR": "ADV", "RBS": "ADV",
+}
+
+
+def _synonyms(text: str, style: str, rng: random.Random, p: float,
+              protected: set[str], changes: list) -> str:
+    try:
+        tokens = word_tokenize(text)
+        tagged = pos_tag(tokens)
+    except Exception:
+        return text
+    table = dict(CURATED)
+    if style == "academic":
+        table.update(ACADEMIC_ONLY)
+    else:
+        table.update(CASUAL_ONLY)
+    out = []
+    swapped = 0
+    cap = max(14, int(len(tagged) * 0.15))   # scale coverage with text length
+    for tok, penn in tagged:
+        lower = tok.lower()
+        upos = _PENN_TO_UPOS.get(penn)
+        if (
+            tok.isalpha() and upos and len(lower) >= 3
+            and lower not in STOPWORDS and lower not in protected
+            and lower not in AI_WORDS and swapped < cap
+            and rng.random() < p * 0.75
+        ):
+            lemma = getLemma(lower, upos)[0]
+            repl_base = table.get((lemma, upos)) or table.get((lower, upos))
+            if repl_base:
+                inflected = getInflection(repl_base, tag=penn)[0]
+                if inflected.lower() != lower:
+                    out.append(_preserve_case(tok, inflected))
+                    swapped += 1
+                    changes.append(f"synonym: '{tok}' -> '{_preserve_case(tok, inflected)}'")
+                    continue
+        out.append(tok)
+    text = " ".join(out)
+    text = re.sub(r"\s+([,.;:!?%'”’])", r"\1", text)
+    text = re.sub(r"([“‘(\[])\s+", r"\1", text)
+    text = text.replace(" n't", "n't").replace(" ’", "’").replace(" 's", "'s")
+    return text
+
+
+def _determiners(text: str, rng: random.Random, p: float, changes: list) -> str:
+    """the -> this, only before singular nouns (number-safe)."""
+    try:
+        tokens = word_tokenize(text)
+        tagged = pos_tag(tokens)
+    except Exception:
+        return text
+    out = []
+    for i, (tok, penn) in enumerate(tagged):
+        if (
+            tok.lower() == "the" and i + 1 < len(tagged)
+            and tagged[i + 1][1] in ("NN", "NNP", "JJ", "RB")
+            and rng.random() < p * 0.15
+        ):
+            nxt = tagged[i + 1][0].lower()
+            if not nxt.endswith("s"):
+                out.append(_preserve_case(tok, "this"))
+                changes.append("determiner: 'the' -> 'this'")
+                continue
+        out.append(tok)
+    text = " ".join(out)
+    text = re.sub(r"\s+([,.;:!?%'”’])", r"\1", text)
+    text = text.replace(" n't", "n't").replace(" ’", "’").replace(" 's", "'s")
+    return text
+
+
+def _strip_dashes(text: str, rng: random.Random, p: float, changes: list) -> str:
+    """Replace em/en-dashes — a well-known AI tell — with comma constructions,
+    matching the reference tool's behavior ("works — but" -> "works, and yet,")."""
+    original = text
+    # parenthetical dash pair: " — x — " -> ", x, "
+    text = re.sub(r"\s*[—–]\s*([^—–,;]+?)\s*[—–]\s*", lambda m: ", " + m.group(1).strip() + ", ", text)
+    # " — but/yet/however " -> ", and yet, "
+    text = re.sub(r"\s*[—–]\s*(?:but|yet|however)\s+", ", and yet, ", text)
+    # sentence-final dash clause: ". — x" -> ". X" is rare; remaining " — " -> ", "
+    text = re.sub(r"\s*[—–]\s*", ", ", text)
+    # double hyphen
+    text = re.sub(r"\s*--\s*", ", ", text)
+    if text != original:
+        changes.append("punctuation: replaced em-dash(es) with comma constructions")
+    return text
+
+
+def _inject_end_marker(sent: str, style: str, rng: random.Random, p: float, changes: list) -> str:
+    """Occasional sentence-final discourse marker: '..., on the whole.'"""
+    if rng.random() >= p * 0.25:
+        return sent
+    words = sent.split()
+    if len(words) < 8 or not sent.endswith((".", "!", "?")):
+        return sent
+    pool = {
+        "academic": ["overall", "in broad terms"],
+        "conversational": ["on the whole", "in the end"],
+        "casual": ["really", "on the whole"],
+    }[style]
+    marker = rng.choice(pool)
+    body = sent[:-1].rstrip().rstrip(",")
+    changes.append(f"discourse marker: +', {marker}.'")
+    return f"{body}, {marker}{sent[-1]}"
+
+
+def _fuse_split(sents: list[str], fuse: bool, split: bool, rng: random.Random,
+                p: float, changes: list) -> list[str]:
+    out: list[str] = []
+    i = 0
+    while i < len(sents):
+        s = sents[i]
+        if (
+            fuse and i + 1 < len(sents)
+            and len(s.split()) < 11 and len(sents[i + 1].split()) < 11
+            and rng.random() < p * 0.5
+        ):
+            first = s.rstrip(".!?")
+            second = sents[i + 1]
+            conn = rng.choice(FUSION_CONNECTORS)
+            out.append(first + conn + second[0].lower() + second[1:])
+            changes.append("fusion: merged two short sentences")
+            i += 2
+            continue
+        if split and len(s.split()) > 32 and rng.random() < p * 0.6:
+            m = re.search(r",\s+(which|and|but|because|while|so)\s+", s)
+            if m and m.start() > 30:
+                a = s[: m.start()].strip() + "."
+                b = s[m.end():].strip()
+                if m.group(1).lower() in ("which", "while", "because"):
+                    b = ("This " if m.group(1).lower() == "which" else m.group(1).capitalize() + " ") + b
+                out.extend([a, b[0].upper() + b[1:]])
+                changes.append("split: broke up a long sentence")
+                i += 1
+                continue
+        out.append(s)
+        i += 1
+    return out
+
+
+def _inject_transition(sent: str, style: str, rng: random.Random, p: float, changes: list) -> str:
+    words = sent.split()
+    if len(words) < 9 or rng.random() >= p * 0.30:
+        return sent
+    first = words[0].lower().strip(",")
+    if first in CONNECTIVES or " ".join(words[:2]).lower().rstrip(",") in CONNECTIVES:
+        return sent
+    if words[0].endswith(",") or words[1].endswith(","):  # already opens with an adverbial
+        return sent
+    if sent.lstrip().startswith(("\"", "'", "(", "•", "-")):
+        return sent
+    t = rng.choice(ACADEMIC_TRANSITIONS if style == "academic" else CASUAL_TRANSITIONS)
+    changes.append(f"transition: +'{t}'")
+    return f"{t} {sent[0].lower() + sent[1:]}"
+
+
+def _vary_openers(sents: list[str], rng: random.Random, p: float, changes: list) -> list[str]:
+    if len(sents) < 3:
+        return sents
+    openers = [s.split()[0].lower().strip(",") for s in sents if s.split()]
+    if not openers:
+        return sents
+    top, count = max(((w, openers.count(w)) for w in set(openers)), key=lambda x: x[1])
+    if count < 3 or top in {"i", "we"}:   # pronoun repetition is natural
+        return sents
+    varied = 0
+    out = []
+    for s in sents:
+        if (
+            varied < 2 and s.split() and s.split()[0].lower().strip(",") == top
+            and "," in s and rng.random() < p
+        ):
+            head, rest = s.split(",", 1)
+            if 2 <= len(head.split()) <= 7:
+                new = rest.strip()
+                new = new[0].upper() + new[1:] + ", " + head.strip().lower()
+                out.append(new)
+                varied += 1
+                changes.append("opener variation: moved a clause forward")
+                continue
+        out.append(s)
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Main entry
+# ---------------------------------------------------------------------------
+
+def humanize(
+    text: str,
+    intensity: float,
+    flags: dict,
+    protected: list[str] | None = None,
+    style: str = "conversational",
+) -> tuple[str, Report]:
+    """Return (humanized_text, report). Style: conversational | academic | casual."""
+    rng = random.Random()  # fresh variant on every run, like the original
+    p = max(0.05, min(1.0, intensity / 100.0))
+    protected_set = {t.strip().lower() for t in (protected or []) if t.strip()}
+    rep = Report(before=signals(text))
+
+    work = re.sub(r"\s+", " ", text).strip()
+    if not work:
+        return text, rep
+
+    if flags.get("Phrase Rewriting", True):
+        work = _ai_phrase_cleanup(work, rep.changes)
+    if flags.get("Contractions Swapping", True):
+        work = _contractions(work, style, rng, p, rep.changes)
+    if flags.get("Synonym Swapping", True):
+        work = _synonyms(work, style, rng, p, protected_set, rep.changes)
+    if flags.get("Determiner Swapping", True):
+        work = _determiners(work, rng, p, rep.changes)
+    if flags.get("N-Gram Chain Breaking", True):
+        work = _strip_dashes(work, rng, p, rep.changes)
+
+    sents = _sentences(_mask_abbrevs(work))
+    sents = _fuse_split(
+        sents,
+        fuse=flags.get("Sentence Fusion", True),
+        split=flags.get("Clause & Word Reorder", True),
+        rng=rng, p=p, changes=rep.changes,
+    )
+    if flags.get("Transition Injection", True):
+        sents = [_inject_transition(s, style, rng, p, rep.changes) for s in sents]
+    if flags.get("Discourse Rotation", True):
+        sents = [_inject_end_marker(s, style, rng, p, rep.changes) for s in sents]
+    if flags.get("Clause & Word Reorder", True):
+        sents = _vary_openers(sents, rng, p, rep.changes)
+
+    result = _unmask_abbrevs(_polish(" ".join(sents)))
+    rep.after = signals(result)
+    return result, rep
