@@ -699,14 +699,108 @@ reports below (tap any screenshot to zoom):</p>
                     st.markdown("\n".join(f"- {c}" for c in rep.changes[:40]))
 
     with tab_doc:
+        import docproc
+
         st.markdown("##### 📤 Upload Document File(s) or ZIP Archive")
-        st.file_uploader(
-            "Upload",
-            type=["txt", "md", "docx", "tex", "csv", "xlsx", "zip"],
-            accept_multiple_files=True,
-            label_visibility="collapsed",
+        st.caption(
+            "Supports batch upload of multiple files and full .zip archives. "
+            "Inside ZIP archives, supported documents & code are humanized while "
+            "images, binaries, and other files remain 100% untouched."
         )
-        st.caption("In-place humanization with full structure preservation (replica stub).")
+        uploads = st.file_uploader(
+            "Choose Document(s) or ZIP Archive (.docx, .xlsx, .csv, .tex, .txt, .md, .r, .py, .cpp, .zip, etc.)",
+            type=docproc.UPLOAD_TYPES,
+            accept_multiple_files=True,
+        )
+        if uploads:
+            done = st.session_state.get("doc_zip_ready", False) and \
+                st.session_state.get("doc_upload_sig") == [u.name for u in uploads]
+            names = ", ".join(u.name for u in uploads)
+            st.info(
+                f"**{len(uploads)} File{'s' if len(uploads) != 1 else ''} selected:** "
+                f"{names} · {'🟢 Humanized & Ready' if done else '🔵 Ready to Humanize'}"
+            )
+            st.button("✕ Clear All", key="doc_clear",
+                      on_click=lambda: [st.session_state.pop(k, None) for k in
+                                        ("doc_zip", "doc_results", "doc_changes",
+                                         "doc_elapsed", "doc_zip_ready", "doc_upload_sig")])
+            for u in uploads:
+                blob = u.getvalue()
+                fmt = docproc.detect_format(u.name, blob)
+                extra = (" Each file inside is detected from its own name and content."
+                         if fmt == "ZIP archive" else " (from the file itself).")
+                st.caption(f"{u.name}: Detected format: {fmt}{extra}")
+
+            btn_label = (
+                "🗂️ Re-process & Humanize Documents" if done
+                else f"🗂️ Process & Humanize All {len(uploads)} Document{'s' if len(uploads) != 1 else ''}"
+            )
+            if st.button(btn_label, type="primary"):
+                protected = [t for t in protected_raw.split(",")] if protected_raw else []
+                style_key = (
+                    "academic" if style_preset.startswith("Academic")
+                    else "casual" if style_preset.startswith("Casual")
+                    else "conversational"
+                )
+
+                def _hz(text):
+                    return _engine_humanize(text, intensity, flags, protected, style_key)
+
+                prog = st.progress(0.0, text="Processing document(s)... Please wait...")
+                status = st.empty()
+
+                def _file_progress(i, n, fname, stage):
+                    prog.progress(i / max(1, n),
+                                  text=f"[{i + 1}/{n}] {fname}: humanizing...")
+
+                t0 = time.perf_counter()
+                payload = [(u.name, u.getvalue()) for u in uploads]
+                zip_bytes, results, total_changes = docproc.process_files(
+                    payload, _hz, progress=_file_progress)
+                elapsed = time.perf_counter() - t0
+                prog.progress(1.0, text="Done.")
+                status.empty()
+
+                stamp = time.strftime("%d%b%Y_%H%M%S")
+                st.session_state.doc_zip = (f"Turnitink_Humanized_Docs_{stamp}.zip", zip_bytes)
+                st.session_state.doc_results = results
+                st.session_state.doc_changes = total_changes
+                st.session_state.doc_elapsed = elapsed
+                st.session_state.doc_upload_sig = [u.name for u in uploads]
+                st.session_state.doc_zip_ready = True
+                st.rerun()
+
+        if st.session_state.get("doc_zip_ready"):
+            results = st.session_state.doc_results
+            st.success(f"{len(results)} Document / Archive item(s) humanized successfully!")
+            for u in uploads or []:
+                st.caption(f"{u.name}: Detected language: "
+                           f"{'English' if language_sel == 'Auto' else language_sel}")
+            zip_name, zip_bytes = st.session_state.doc_zip
+            st.download_button(
+                f"🗜️ Download All as Branded Archive ({zip_name})",
+                data=zip_bytes, file_name=zip_name, mime="application/zip",
+                type="primary",
+            )
+            st.markdown("**Processed Documents Breakdown**")
+            st.table({
+                "Filename": [r.name for r in results],
+                "Word Count": [f"{r.words:,} words" if r.words else "—" for r in results],
+                "Status": [r.status for r in results],
+            })
+            preview = next((r for r in results if r.preview_before), None)
+            if preview:
+                with st.expander("🔍 Preview Document Changes (Sample)"):
+                    pc1, pc2 = st.columns(2)
+                    pc1.markdown("**Before**")
+                    pc1.code(preview.preview_before, language=None)
+                    pc2.markdown("**After**")
+                    pc2.code(preview.preview_after, language=None)
+            with st.expander("🆚 Humanizing Summary"):
+                m1, m2, m3 = st.columns(3)
+                m1.metric("Total Transformations Applied", st.session_state.doc_changes)
+                m2.metric("Execution Time", f"{st.session_state.doc_elapsed:.2f}s")
+                m3.metric("Files Processed", len(results))
 
     st.markdown(
         """

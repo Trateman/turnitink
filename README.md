@@ -34,7 +34,11 @@ Opens at <http://localhost:8501>.
   (blue) · Pruned (red strikethrough)
 - **Detector-signals panel**: burstiness σ, AI-phrase hits before/after
 - Code Comment Humanizer, Citation Inserter, Pairwise Similarity (basic)
-- Document / Batch ZIP upload (stub)
+- **Document / Batch ZIP**: multi-file & ZIP upload; DOCX (styles preserved),
+  Excel/CSV (formulas preserved), LaTeX (commands & math preserved), Markdown/
+  TXT, and code files (comments only) humanized in place; images & binaries in
+  ZIPs pass through byte-identical; results repacked as a branded archive with
+  a per-file breakdown table and change preview
 
 ## Notes
 
