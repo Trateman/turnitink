@@ -541,7 +541,7 @@ def page_remover():
             "Sentence Fusion", "Transition Injection", "Clause & Word Reorder",
             "Nominalization / Verbalization", "Appositive Insertion",
             "Discourse Rotation", "Contractions Swapping", "N-Gram Chain Breaking",
-            "Conceptual Bridging", "Information Reordering",
+            "Conceptual Bridging", "Information Reordering", "Relative-Clause Trim",
         ]
         flags = {}
         for i, name in enumerate(toggle_names):

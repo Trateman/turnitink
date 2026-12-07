@@ -21,8 +21,10 @@ Opens at <http://localhost:8501>.
   (`humanizer.py`) — AI-cliché cleanup ("utilize" → "use", "plays a crucial
   role" → "matters"), curated POS-aware synonyms (NLTK + lemminflect),
   contraction swap, em-dash removal ("— but" → ", and yet,"), burstiness
-  (sentence fusion/split), transition & discourse-marker variation, opener
-  rotation, grammar polish (a/an agreement, abbreviation-safe: et al., i.e.)
+  (sentence fusion/split, semicolon splitting), transition & discourse-marker
+  variation, opener rotation, relative-clause trim ("that was collected" →
+  "collected"), grammar polish (a/an agreement, abbreviation-safe: et al., i.e.)
+  — with proper-noun guards so fusion/transitions never mangle names
 - **Fresh variant every run** (non-deterministic), intensity slider 0–100
 - **Style presets**: Conversational / Academic / Casual (register-aware)
 - **Protected terms** blacklist, 18 fine-grained transformation toggles

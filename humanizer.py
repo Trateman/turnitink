@@ -11,6 +11,8 @@ Independent re-implementation. Multi-pass, grammar-safe transformations:
 7.  Transition injection     (additive transitions only — no false contrast)
 8.  Opener variation         (rotates repeated sentence openings)
 9.  Polish                   (a/an agreement, capitalization, spacing — always on)
+10. Relative-clause trim     ("that was collected" -> "collected")
+    + semicolon splitting & proper-noun guards in fusion/transition passes
 
 Every pass is probability-scaled by intensity and skips protected terms.
 Synonym substitutions come from a curated map rather than free WordNet
@@ -73,6 +75,22 @@ AI_PHRASES = {
     "a plethora of": "plenty of",
     "a myriad of": "many",
     "the fact that": "that",
+    "as a result of": "because of",
+    "in light of the fact that": "because",
+    "has the ability to": "can",
+    "have the ability to": "can",
+    "is able to": "can",
+    "are able to": "can",
+    "takes into account": "considers",
+    "take into account": "consider",
+    "plays a significant role in": "matters for",
+    "plays a significant role": "matters",
+    "stands as a testament to": "shows",
+    "in the realm of": "in",
+    "the majority of": "most",
+    "a significant number of": "many",
+    "it should be noted that": "note that",
+    "as such,": "so,",
 }
 
 # Single-word AI clichés → plainer synonyms (formal-cliché → natural).
@@ -100,6 +118,14 @@ AI_WORDS = {
     "landscape": "field", "realm": "area",
     "foster": "build", "fosters": "builds", "garner": "earn", "garnered": "earned",
     "enhance": "improve", "enhances": "improves", "enhanced": "improved",
+    "intricacies": "details", "landscapes": "fields", "tapestry": "mix",
+    "beacon": "sign", "groundbreaking": "new", "revolutionize": "transform",
+    "revolutionizes": "transforms", "transformative": "sweeping",
+    "innovative": "new", "vibrant": "lively", "vast": "huge",
+    "pivotal role": "key role", "whilst": "while", "amongst": "among",
+    "in addition": "also", "consequently": "so", "thus": "so",
+    "acquire": "get", "acquires": "gets", "reside": "live", "resides": "lives",
+    "witness": "see", "witnessed": "saw", "showcase": "show", "showcases": "shows",
 }
 
 CONNECTIVES = {
@@ -147,6 +173,20 @@ STOPWORDS = {
 
 AN_EXCEPTIONS = {"hour", "honest", "honor", "heir", "hourly", "honorable"}
 A_EXCEPTIONS = {"university", "user", "unique", "one", "once", "european", "uniform", "useful", "unicorn", "union", "unit", "united"}
+
+def _starts_proper(sent: str) -> bool:
+    """True if the sentence opens with a proper noun (never lowercase those)."""
+    first = sent.lstrip("\"'([“‘ ").split()[:1]
+    if not first:
+        return False
+    word = first[0].strip(",;")
+    if len(word) > 1 and word.isupper():   # acronyms: NASA, UN, FBI
+        return True
+    try:
+        return pos_tag([word])[0][1] in ("NNP", "NNPS")
+    except Exception:
+        return False
+
 
 # Fusion uses neutral connectors only — contrast/causality must not be invented.
 FUSION_CONNECTORS = [", and ", "; ", " and "]
@@ -201,6 +241,12 @@ CURATED: dict[tuple[str, str], str] = {
     ("explore", "VERB"): "examine",
     ("fall", "VERB"): "drop",
     ("drop", "VERB"): "fall",
+    ("use", "VERB"): "employ",
+    ("face", "VERB"): "meet",
+    ("pose", "VERB"): "present",
+    ("shape", "VERB"): "mold",
+    ("drive", "VERB"): "fuel",
+    ("hold", "VERB"): "keep",
     # nouns
     ("student", "NOUN"): "learner",
     ("method", "NOUN"): "approach",
@@ -234,6 +280,9 @@ CURATED: dict[tuple[str, str], str] = {
     ("clearly", "ADV"): "obviously",
     ("obviously", "ADV"): "clearly",
     ("currently", "ADV"): "now",
+    ("generally", "ADV"): "mostly",
+    ("typically", "ADV"): "usually",
+    ("increasingly", "ADV"): "more and more",
 }
 ACADEMIC_ONLY: dict[tuple[str, str], str] = {
     ("try", "VERB"): "attempt",
@@ -386,7 +435,7 @@ def signals(text: str) -> dict:
 def _ai_phrase_cleanup(text: str, changes: list) -> str:
     """Always thorough — cliché removal is cleanup, not disguise."""
     for phrase in sorted(AI_PHRASES, key=len, reverse=True):
-        pat = re.compile(rf"\b{re.escape(phrase)}\b", re.IGNORECASE)
+        pat = re.compile(rf"(?<![A-Za-z]){re.escape(phrase)}(?![A-Za-z])", re.IGNORECASE)
         if pat.search(text):
             text = pat.sub(lambda m: _preserve_case(m.group(0), AI_PHRASES[phrase]), text)
             changes.append(f"phrase: '{phrase}' -> '{AI_PHRASES[phrase]}'")
@@ -483,6 +532,22 @@ def _determiners(text: str, rng: random.Random, p: float, changes: list) -> str:
     return text
 
 
+_REL_REL = re.compile(
+    r"\b(?:that|which|who)\s+(?:was|were|is|are|has been|have been|had been)\s+([a-z]+(?:ed|en))\b",
+    re.IGNORECASE,
+)
+
+
+def _trim_relatives(text: str, rng: random.Random, p: float, changes: list) -> str:
+    """'the data that was collected' -> 'the data collected' (cuts AI wordiness)."""
+    def _sub(m: re.Match) -> str:
+        if rng.random() >= p:
+            return m.group(0)
+        changes.append(f"relative trim: '{m.group(0)}' -> '{m.group(1)}'")
+        return m.group(1)
+    return _REL_REL.sub(_sub, text)
+
+
 def _strip_dashes(text: str, rng: random.Random, p: float, changes: list) -> str:
     """Replace em/en-dashes — a well-known AI tell — with comma constructions,
     matching the reference tool's behavior ("works — but" -> "works, and yet,")."""
@@ -527,6 +592,7 @@ def _fuse_split(sents: list[str], fuse: bool, split: bool, rng: random.Random,
         if (
             fuse and i + 1 < len(sents)
             and len(s.split()) < 11 and len(sents[i + 1].split()) < 11
+            and not _starts_proper(sents[i + 1])
             and rng.random() < p * 0.5
         ):
             first = s.rstrip(".!?")
@@ -536,6 +602,16 @@ def _fuse_split(sents: list[str], fuse: bool, split: bool, rng: random.Random,
             changes.append("fusion: merged two short sentences")
             i += 2
             continue
+        # semicolon split: "a; b" -> "a. B" is another burstiness win
+        if split and ";" in s and len(s.split()) > 14 and rng.random() < p * 0.5:
+            head, tail = s.split(";", 1)
+            if len(head.split()) >= 4 and len(tail.split()) >= 4:
+                out.append(head.strip() + ".")
+                tail = tail.strip()
+                out.append(tail[0].upper() + tail[1:])
+                changes.append("split: semicolon clause -> new sentence")
+                i += 1
+                continue
         if split and len(s.split()) > 32 and rng.random() < p * 0.6:
             m = re.search(r",\s+(which|and|but|because|while|so)\s+", s)
             if m and m.start() > 30:
@@ -563,6 +639,8 @@ def _inject_transition(sent: str, style: str, rng: random.Random, p: float, chan
         return sent
     if sent.lstrip().startswith(("\"", "'", "(", "•", "-")):
         return sent
+    if _starts_proper(sent):
+        return sent
     t = rng.choice(ACADEMIC_TRANSITIONS if style == "academic" else CASUAL_TRANSITIONS)
     changes.append(f"transition: +'{t}'")
     return f"{t} {sent[0].lower() + sent[1:]}"
@@ -585,7 +663,7 @@ def _vary_openers(sents: list[str], rng: random.Random, p: float, changes: list)
             and "," in s and rng.random() < p
         ):
             head, rest = s.split(",", 1)
-            if 2 <= len(head.split()) <= 7:
+            if 2 <= len(head.split()) <= 7 and not any(w[:1].isupper() for w in head.split()[1:]):
                 new = rest.strip()
                 new = new[0].upper() + new[1:] + ", " + head.strip().lower()
                 out.append(new)
@@ -627,6 +705,8 @@ def humanize(
         work = _determiners(work, rng, p, rep.changes)
     if flags.get("N-Gram Chain Breaking", True):
         work = _strip_dashes(work, rng, p, rep.changes)
+    if flags.get("Relative-Clause Trim", True):
+        work = _trim_relatives(work, rng, p, rep.changes)
 
     sents = _sentences(_mask_abbrevs(work))
     sents = _fuse_split(
