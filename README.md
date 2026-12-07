@@ -37,8 +37,9 @@ Opens at <http://localhost:8501>.
 - **Document / Batch ZIP**: multi-file & ZIP upload; DOCX (styles preserved),
   Excel/CSV (formulas preserved), LaTeX (commands & math preserved), Markdown/
   TXT, and code files (comments only) humanized in place; images & binaries in
-  ZIPs pass through byte-identical; results repacked as a branded archive with
-  a per-file breakdown table and change preview
+  ZIPs pass through byte-identical. Single documents download in their original
+  extension; multiple uploads and ZIP inputs download as a branded archive.
+  Both show a per-file breakdown and change preview.
 
 ## Notes
 

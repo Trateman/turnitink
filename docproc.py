@@ -58,6 +58,7 @@ class FileResult:
     preview_before: str = ""
     preview_after: str = ""
     untouched: bool = False
+    output_name: str = ""
 
 
 def detect_format(name: str, blob: bytes) -> str:
@@ -165,7 +166,7 @@ def _do_sheet(name: str, blob: bytes, humanize, sink, progress=None):
 
 def _do_xlsx(name: str, blob: bytes, humanize, sink, progress=None):
     from openpyxl import load_workbook
-    wb = load_workbook(io.BytesIO(blob))               # formulas preserved as-is
+    wb = load_workbook(io.BytesIO(blob), keep_vba=_ext(name) in {"xlsm", "xltm"})
     cells = []
     for ws in wb.worksheets:
         for row in ws.iter_rows():
@@ -305,7 +306,8 @@ def process_files(uploads, humanize, progress=None):
         processed.append((arc_h, new_bytes, "humanized"))
         results.append(FileResult(label, new_bytes, words,
                                   status="Ready in ZIP" + (" (Humanized in ZIP)" if prefix else ""),
-                                  preview_before=pb, preview_after=pa))
+                                  preview_before=pb, preview_after=pa,
+                                  output_name=arc_h))
 
     n = len(uploads)
     for i, (fname, blob) in enumerate(uploads):
