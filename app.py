@@ -1,9 +1,12 @@
 """TurnitInk writing studio, built with Streamlit."""
 
 import difflib
+import math
 import mimetypes
 import re
 import time
+import unicodedata
+from collections import Counter
 
 import streamlit as st
 
@@ -273,7 +276,7 @@ def page_remover():
         protected_raw = st.text_input(
             "Protected terms (comma-separated)",
             placeholder="e.g. calibration, uncertainty",
-            help="These terms are excluded from synonym swapping.",
+            help="Terms and phrases to preserve during rewriting.",
         )
         cols = st.columns(3)
         toggle_names = [
@@ -386,7 +389,20 @@ def page_remover():
             accept_multiple_files=True,
             key=f"doc_upload_{st.session_state.get('doc_upload_version', 0)}",
         )
-        upload_sig = tuple(u.file_id for u in uploads)
+        formats = [docproc.detect_format(u.name, u.getvalue()) for u in uploads]
+        careful = False
+        if any(fmt in {"DOCX", "ZIP archive"} for fmt in formats):
+            careful = st.radio(
+                "Word editing mode",
+                ["Careful manuscript edit", "Standard rewrite"],
+                horizontal=True,
+                help="Careful editing focuses on clarity and checks each proposed edit. "
+                     "Standard rewriting uses the writing style and intensity above.",
+            ) == "Careful manuscript edit"
+            if careful:
+                st.caption("Word files use a focused copyedit with checks for citations, figures and qualifiers. "
+                           "Bibliographies are left intact.")
+        upload_sig = (tuple(u.file_id for u in uploads), careful)
         batch = st.session_state.get("doc_batch")
         if batch and batch[0] != upload_sig:
             del st.session_state.doc_batch
@@ -397,11 +413,7 @@ def page_remover():
             single = len(uploads) == 1
             status = "Results ready" if done else "Ready to process"
             st.caption(f"{len(uploads)} {'file' if single else 'files'} selected · {status}")
-            formats = []
-            for u in uploads:
-                blob = u.getvalue()
-                fmt = docproc.detect_format(u.name, blob)
-                formats.append(fmt)
+            for u, fmt in zip(uploads, formats):
                 st.text(f"{u.name} · {fmt}")
 
             if done:
@@ -423,6 +435,11 @@ def page_remover():
                 def _hz(text):
                     return _engine_humanize(text, intensity, flags, protected, style_key)
 
+                def _copyedit_word(text):
+                    _load_engine()  # Ensure sentence-tokenizer data is ready.
+                    from humanizer import copyedit_manuscript
+                    return copyedit_manuscript(text, protected)
+
                 prog = st.progress(0.0, text="Processing document(s)... Please wait...")
 
                 def _file_progress(i, n, fname, stage):
@@ -432,7 +449,9 @@ def page_remover():
                 t0 = time.perf_counter()
                 payload = [(u.name, u.getvalue()) for u in uploads]
                 zip_bytes, results, total_changes = docproc.process_files(
-                    payload, _hz, progress=_file_progress)
+                    payload, _hz, progress=_file_progress,
+                    word_copyedit=_copyedit_word if careful else None,
+                )
                 elapsed = time.perf_counter() - t0
                 prog.progress(1.0, text="Done.")
 
@@ -444,13 +463,26 @@ def page_remover():
         if batch:
             _, zip_name, zip_bytes, results, total_changes, elapsed = batch
             completed = sum(not r.untouched for r in results)
+            revised = sum(not r.untouched and r.status != "Reviewed · no edits applied" for r in results)
             direct = single and formats[0] != "ZIP archive"
-            if direct and completed:
+            word_review = [
+                {"File": result.name, "Document area": label, "Paragraphs inspected": counts.scanned,
+                 "Paragraphs reviewed": counts.reviewed, "Paragraphs revised": counts.revised,
+                 "Chunks reviewed": counts.chunks}
+                for result in results for label, counts in getattr(result, "coverage", {}).items()
+            ]
+            if direct and revised:
                 st.success("Document humanized successfully!")
+            elif revised:
+                st.success(f"{revised} document / archive item(s) humanized successfully!")
             elif completed:
-                st.success(f"{completed} document / archive item(s) humanized successfully!")
+                st.info("Review complete. No edits were applied.")
             else:
                 st.warning("No documents were humanized. See the breakdown below.")
+            if direct and careful and word_review:
+                chunks_reviewed = sum(row["Chunks reviewed"] for row in word_review)
+                st.caption(f"Careful manuscript edit · {chunks_reviewed:,} chunks reviewed · "
+                           f"{total_changes:,} edits applied")
             if direct and completed:
                 result = results[0]
                 extension = "." + result.output_name.rsplit(".", 1)[-1]
@@ -473,8 +505,17 @@ def page_remover():
                 st.dataframe({
                     "Filename": [r.name for r in results],
                     "Word count": [f"{r.words:,}" if r.words else "—" for r in results],
-                    "Status": ["Ready to download" if direct and not r.untouched else r.status for r in results],
+                    "Status": ["Ready to download" if direct and r.status == "Ready in ZIP"
+                               else r.status for r in results],
                 }, hide_index=True, use_container_width=True)
+            if word_review:
+                with st.expander("Word document coverage", expanded=direct):
+                    st.caption(
+                        "TurnitInk inspects the document’s text areas in full. Reviewed paragraphs "
+                        "contain eligible prose; revised paragraphs received at least one edit. "
+                        "Word’s page count can change when it lays out the revised text."
+                    )
+                    st.dataframe(word_review, hide_index=True, use_container_width=True)
             preview = next((r for r in results if r.preview_before), None)
             if preview:
                 with st.expander("Preview document changes"):
@@ -493,41 +534,125 @@ def page_remover():
 
 
 def page_code():
+    from docproc import revise_code_comments
+
     st.title("Code comments")
-    st.caption("Revise comments marked with `#`.")
-    src = st.text_area("Source code", height=240, placeholder="Paste code with # comments.")
-    if st.button("Humanize comments", type="primary", disabled=not src.strip()):
-        def repl(m):
-            out, _ = _engine_humanize(
-                m.group(1), 75,
-                {"Synonym Swapping": True, "Contractions Swapping": True},
-                [], "conversational",
-            )
-            return "# " + out
-        out = re.sub(r"#\s*(.+)", repl, src)
-        st.code(out, language=None)
+    st.caption("Revise prose comments while preserving source strings, directives, and code.")
+    languages = {"Python": "py", "JavaScript": "js", "TypeScript": "ts", "C++": "cpp",
+                 "Java": "java", "Shell": "sh", "SQL": "sql", "HTML": "html", "R": "r"}
+    language = st.selectbox("Language", list(languages))
+    src = st.text_area("Source code", height=240, placeholder="Paste source code with comments.")
+    suffix = languages[language]
+    source_key = (suffix, src)
+    run = st.button("Humanize comments", type="primary")
+    if run and not src.strip():
+        st.warning("Paste source code to get started.")
+    if run and src.strip():
+        def revise(text):
+            return _engine_humanize(text, 75, {}, [], "conversational")
+
+        try:
+            output, reports = revise_code_comments(f"source.{suffix}", src, revise)
+        except (ValueError, SyntaxError, EOFError, ImportError) as error:
+            st.session_state.pop("code_revision", None)
+            st.warning(f"Source left unchanged: {error}")
+        else:
+            st.session_state.code_revision = (source_key, output, len(reports))
+    revision = st.session_state.get("code_revision")
+    if revision and revision[0] == source_key:
+        _, output, revised_comments = revision
+        st.caption(f"{revised_comments:,} comments revised")
+        st.code(output, language=None)
+        st.download_button("Download source", output, f"source_revised.{suffix}", mime="text/plain")
     footer()
 
 
 def page_citation():
+    from citations import export_bibtex, export_json, make_reference
+
     st.title("Citations")
-    st.info("Citation insertion and export are not available yet.")
+    st.caption("Build citations and exports from sources you’ve verified.")
+    references = st.session_state.setdefault("references", [])
+    with st.form("add_reference"):
+        authors = st.text_input("Authors", placeholder="Family, Given; Family, Given",
+                                help="Separate authors with semicolons. Enter organisation names as written.")
+        title = st.text_input("Title")
+        left, right = st.columns([1, 3])
+        year = left.text_input("Year", max_chars=4)
+        publication = right.text_input("Journal (optional)")
+        doi = st.text_input("DOI (optional)")
+        if st.form_submit_button("Add reference", type="primary"):
+            try:
+                reference = make_reference(authors, title, year, publication, doi, {ref.key for ref in references})
+            except ValueError as error:
+                st.warning(str(error))
+            else:
+                references.append(reference)
+    if references:
+        if st.button("Remove last reference"):
+            references.pop()
+            st.rerun()
+        st.dataframe([
+            {"Title": ref.title, "Author–date": ref.citation, "Numbered": f"[{index}]",
+             "LaTeX": rf"\cite{{{ref.key}}}"}
+            for index, ref in enumerate(references, 1)
+        ], hide_index=True)
+        bib, structured = st.columns(2)
+        bib.download_button("Download BibTeX", export_bibtex(references), "references.bib", mime="text/plain")
+        structured.download_button("Download JSON", export_json(references), "references.json",
+                                   mime="application/json")
     footer()
 
 
 def page_similarity():
     st.title("Compare documents")
-    st.caption("Compare how many unique words two passages share.")
+    st.caption("Compare shared vocabulary, word frequencies, and exact phrases.")
     a_col, b_col = st.columns(2)
     with a_col:
         a = st.text_area("Document A", height=150)
     with b_col:
         b = st.text_area("Document B", height=150)
-    if st.button("Compare passages", type="primary", disabled=not (a.strip() and b.strip())):
-        ta, tb = set(a.lower().split()), set(b.lower().split())
-        jaccard = len(ta & tb) / max(1, len(ta | tb))
-        st.metric("Jaccard Similarity", f"{jaccard:.1%}")
+    if st.button("Compare passages", type="primary"):
+        st.session_state.comparison = ((a, b), _compare_passages(a, b))
+    saved = st.session_state.get("comparison")
+    if saved and saved[0] == (a, b):
+        comparison = saved[1]
+        if comparison is None:
+            st.warning("Enter passages that contain words.")
+        else:
+            vocabulary, frequency, phrase_overlap, matches = comparison
+            first, second, third = st.columns(3)
+            first.metric("Shared vocabulary", f"{vocabulary:.1%}",
+                         help="Shared unique words divided by all unique words in both passages.")
+            second.metric("Word-frequency similarity", f"{frequency:.1%}",
+                          help="Cosine similarity of the word counts.")
+            third.metric("Shared 5-word phrases", "—" if phrase_overlap is None else f"{phrase_overlap:.1%}",
+                         help="Overlap of distinct 5-word sequences. Requires five words in each passage.")
+            if matches:
+                with st.expander("View matching phrases"):
+                    st.code("\n".join(matches), language=None)
     footer()
+
+
+def _compare_passages(a, b):
+    words = [
+        re.findall(r"[^\W_]+(?:'[^\W_]+)*", unicodedata.normalize("NFKC", text).casefold().replace("’", "'"))
+        for text in (a, b)
+    ]
+    left, right = map(Counter, words)
+    if not left or not right:
+        return None
+    shared = left.keys() & right.keys()
+    vocabulary = len(shared) / len(left.keys() | right.keys())
+    magnitude = math.sqrt(sum(n * n for n in left.values()) * sum(n * n for n in right.values()))
+    frequency = sum(left[word] * right[word] for word in shared) / magnitude
+    a_phrases, b_phrases = [
+        {" ".join(tokens[index:index + 5]) for index in range(len(tokens) - 4)}
+        for tokens in words
+    ]
+    matching = a_phrases & b_phrases
+    overlap = len(matching) / len(a_phrases | b_phrases) if a_phrases and b_phrases else None
+    return vocabulary, frequency, overlap, sorted(matching)[:20]
 
 
 # ----------------------------------------------------------------------------

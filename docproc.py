@@ -7,7 +7,7 @@ In-place humanization with structure preservation:
   environments preserved.
 - Spreadsheets (.csv/.tsv/.tab/.psv, .xlsx/.xlsm/.xltm/.xltx) — cell-by-cell;
   formulas (=...) and numbers untouched, structure preserved.
-- Word (.docx) — paragraphs & table cells humanized; paragraph styles kept.
+- Word (.docx) — document text parts inspected and revised in place.
 - Code (py/js/ts/java/c/cpp/go/rs/...) — only comments humanized; code untouched.
 - ZIP — supported entries humanized in place; images, binaries and unknown
   types copied byte-for-byte, untouched.
@@ -18,8 +18,12 @@ from __future__ import annotations
 import csv
 import io
 import re
+import tokenize
 import zipfile
+import zlib
+from bisect import bisect_right
 from dataclasses import dataclass, field
+from difflib import SequenceMatcher
 
 TEXT_EXTS = {"txt", "md", "markdown", "qmd", "rmd"}
 TEX_EXTS = {"tex"}
@@ -38,14 +42,12 @@ UPLOAD_TYPES = sorted(SUPPORTED)
 
 _DELIMS = {"csv": ",", "tsv": "\t", "tab": "\t", "psv": "|"}
 
-# comment syntax per family (line markers); block comments handled for C-style
-_HASH = {"py", "pyw", "r", "sh", "bash", "zsh", "ps1", "yaml", "yml", "toml"}
-_SLASH = {
-    "java", "cs", "js", "jsx", "ts", "tsx", "go", "rs", "php", "swift", "kt",
-    "scala", "c", "cpp", "cc", "cxx", "h", "hpp", "css",
-}
-_DASH = {"sql"}
-_HTML = {"html", "xml"}
+@dataclass
+class WordCoverage:
+    scanned: int = 0
+    reviewed: int = 0
+    revised: int = 0
+    chunks: int = 0
 
 
 @dataclass
@@ -59,6 +61,7 @@ class FileResult:
     preview_after: str = ""
     untouched: bool = False
     output_name: str = ""
+    coverage: dict[str, WordCoverage] = field(default_factory=dict)
 
 
 def detect_format(name: str, blob: bytes) -> str:
@@ -88,23 +91,65 @@ def _looks_prose(s: str) -> bool:
     return len(s.split()) >= 4 and sum(c.isalpha() for c in s) >= 10
 
 
-def _humanize_chunked(text: str, humanize, report_sink: list,
-                      progress=None, chunk_words: int = 300) -> str:
-    """Split long prose into paragraph-sized chunks so huge docs stay fast."""
-    paras = re.split(r"(\n\s*\n|\n)", text)
-    out, done = [], 0
-    total = sum(1 for seg in paras if seg.strip())
-    for seg in paras:
-        if not seg.strip() or not _looks_prose(seg):
-            out.append(seg)
+def _revise_fragment(text, humanize, sink):
+    body = text.strip()
+    if not _looks_prose(body):
+        return text
+    revised, report = humanize(body)
+    revised = revised.strip()
+    if not body.endswith((".", "!", "?")) and revised.endswith("."):
+        revised = revised[:-1]
+    if not revised or revised == body:
+        return text
+    sink.append(report)
+    left = len(text) - len(text.lstrip())
+    return text[:left] + revised + text[left + len(body):]
+
+
+_FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
+_MD_PREFIX = re.compile(r"^ {0,3}(?:(?:#{1,6}|>|[-+*]|\d+[.)]) +)?")
+_MD_STRUCTURE = re.compile(r"[`<>{}\[\]$*_|\\]|(?:https?://)|^ {0,3}(?:---|===|:::)")
+_MD_RAW_HTML = re.compile(r"^\s*<(script|style|pre|code)(?:[\s>]|$)", re.I)
+
+
+def _revise_markdown(text, humanize, sink):
+    output = []
+    fence = None
+    html_end = None
+    lines = text.splitlines(keepends=True)
+    front_matter = bool(lines and lines[0].strip() == "---")
+    for index, line in enumerate(lines):
+        if front_matter:
+            output.append(line)
+            if index and line.strip() in {"---", "..."}:
+                front_matter = False
             continue
-        h, rep = humanize(seg)
-        report_sink.append(rep)
-        out.append(h)
-        done += 1
-        if progress:
-            progress(done, total)
-    return "".join(out)
+        marker = _FENCE.match(line)
+        if fence:
+            output.append(line)
+            if marker and marker[1][0] == fence[0] and len(marker[1]) >= len(fence) and not line[marker.end():].strip():
+                fence = None
+            continue
+        if marker:
+            fence = marker[1]
+            output.append(line)
+            continue
+        if not html_end:
+            tag = _MD_RAW_HTML.match(line)
+            if tag or line.lstrip().startswith("<!--"):
+                html_end = f"</{tag[1].lower()}>" if tag else "-->"
+        if html_end:
+            output.append(line)
+            if html_end in line.lower():
+                html_end = None
+            continue
+        prefix = _MD_PREFIX.match(line).group()
+        body = line[len(prefix):]
+        if line.startswith(("    ", "\t")) or _MD_STRUCTURE.search(body):
+            output.append(line)
+            continue
+        output.append(prefix + _revise_fragment(body, humanize, sink))
+    return "".join(output)
 
 
 # ---------------------------------------------------------------------------
@@ -112,61 +157,70 @@ def _humanize_chunked(text: str, humanize, report_sink: list,
 # ---------------------------------------------------------------------------
 
 def _do_text(name: str, blob: bytes, humanize, sink, progress=None):
-    text = blob.decode("utf-8", errors="replace")
+    encoding = "utf-8-sig" if blob.startswith(b"\xef\xbb\xbf") else "utf-8"
+    text = blob.decode(encoding)
     before = text[:600]
-    new = _humanize_chunked(text, humanize, sink, progress)
-    return new.encode("utf-8"), len(text.split()), before, new[:600]
+    if _ext(name) == "txt":
+        new = "".join(_revise_fragment(line, humanize, sink) for line in text.splitlines(keepends=True))
+    else:
+        new = _revise_markdown(text, humanize, sink)
+    return new.encode(encoding), len(text.split()), before, new[:600]
 
 
 _TEX_MASK = re.compile(
-    r"(\$\$.*?\$\$|\$[^$]+\$|\\begin\{[^}]*\}.*?\\end\{[^}]*\}|\\[a-zA-Z]+\*?(?:\[[^\]]*\])?(?:\{[^}]*\})?|%[^\n]*)",
+    r"\\begin\{(?P<opaque>verbatim\*?|lstlisting|minted|equation\*?|align\*?|"
+    r"gather\*?|multline\*?|tabular\*?|thebibliography)\}.*?\\end\{(?P=opaque)\}|"
+    r"\$\$.*?\$\$|(?<!\\)\$[^$\r\n]+\$|\\\[.*?\\\]|\\\(.*?\\\)|"
+    r"\\verb\*?(?P<delimiter>[^\w\s])[^\r\n]*?(?P=delimiter)|"
+    r"\\[a-zA-Z]+\*?(?:\[[^\]]*\])?(?:\{[^{}]*\})*|\\[^a-zA-Z]|%[^\r\n]*",
     re.DOTALL,
 )
 
 
 def _do_tex(name: str, blob: bytes, humanize, sink, progress=None):
-    text = blob.decode("utf-8", errors="replace")
-    before = text[:600]
-    parts = _TEX_MASK.split(text)
+    encoding = "utf-8-sig" if blob.startswith(b"\xef\xbb\xbf") else "utf-8"
+    text = blob.decode(encoding)
     out = []
-    total = sum(1 for i in range(0, len(parts), 2) if _looks_prose(parts[i]))
-    done = 0
-    for i, part in enumerate(parts):
-        if i % 2 == 0 and _looks_prose(part):          # prose segment
-            h, rep = humanize(part)
-            sink.append(rep)
-            out.append(h)
-            done += 1
-            if progress:
-                progress(done, total)
-        else:                                          # command/math/comment: keep
-            out.append(part)
+    cursor = 0
+    for match in _TEX_MASK.finditer(text):
+        out.extend((_revise_fragment(text[cursor:match.start()], humanize, sink), match[0]))
+        cursor = match.end()
+    out.append(_revise_fragment(text[cursor:], humanize, sink))
     new = "".join(out)
-    return new.encode("utf-8"), len(text.split()), before, new[:600]
+    return new.encode(encoding), len(text.split()), text[:600], new[:600]
 
 
 def _do_sheet(name: str, blob: bytes, humanize, sink, progress=None):
-    text = blob.decode("utf-8-sig", errors="replace")
+    encoding = "utf-8-sig" if blob.startswith(b"\xef\xbb\xbf") else "utf-8"
+    text = blob.decode(encoding)
     dialect = _DELIMS.get(_ext(name), ",")
-    rows = list(csv.reader(io.StringIO(text), delimiter=dialect))
+    rows = list(csv.reader(io.StringIO(text, newline=""), delimiter=dialect, strict=True))
     cells = [(r, c) for r, row in enumerate(rows) for c, v in enumerate(row)
              if _looks_prose(v) and not v.lstrip().startswith("=")]
     total = len(cells)
     for i, (r, c) in enumerate(cells):
         h, rep = humanize(rows[r][c])
-        sink.append(rep)
-        rows[r][c] = h
+        if h != rows[r][c]:
+            sink.append(rep)
+            rows[r][c] = h
         if progress:
             progress(i + 1, total)
-    buf = io.StringIO()
-    csv.writer(buf, delimiter=dialect, lineterminator="\n").writerows(rows)
     words = len(text.split())
-    return buf.getvalue().encode("utf-8"), words, text[:600], buf.getvalue()[:600]
+    if not sink:
+        return blob, words, text[:600], text[:600]
+    newline = re.search(r"\r\n|\n|\r", text)
+    line_ending = newline[0] if newline else "\n"
+    buf = io.StringIO(newline="")
+    csv.writer(buf, delimiter=dialect, lineterminator=line_ending).writerows(rows)
+    revised = buf.getvalue()
+    if not text.endswith(("\r", "\n")):
+        revised = revised.removesuffix(line_ending)
+    return revised.encode(encoding), words, text[:600], revised[:600]
 
 
 def _do_xlsx(name: str, blob: bytes, humanize, sink, progress=None):
     from openpyxl import load_workbook
-    wb = load_workbook(io.BytesIO(blob), keep_vba=_ext(name) in {"xlsm", "xltm"})
+    wb = load_workbook(io.BytesIO(blob), rich_text=True, keep_vba=_ext(name) in {"xlsm", "xltm"})
     cells = []
     for ws in wb.worksheets:
         for row in ws.iter_rows():
@@ -178,80 +232,295 @@ def _do_xlsx(name: str, blob: bytes, humanize, sink, progress=None):
     words = sum(len(c.value.split()) for c in cells)
     for i, cell in enumerate(cells):
         h, rep = humanize(cell.value)
-        sink.append(rep)
-        cell.value = h
+        if h != cell.value:
+            sink.append(rep)
+            cell.value = h
         if progress:
             progress(i + 1, total)
+    if not sink:
+        return blob, words, "", ""
     buf = io.BytesIO()
     wb.save(buf)
     return buf.getvalue(), words, "", ""
 
 
-def _do_docx(name: str, blob: bytes, humanize, sink, progress=None):
-    import docx
-    doc = docx.Document(io.BytesIO(blob))
-    paras = [p for p in doc.paragraphs if _looks_prose(p.text)]
-    for table in doc.tables:
-        for row in table.rows:
-            for cell in row.cells:
-                paras.extend(p for p in cell.paragraphs if _looks_prose(p.text))
-    total = len(paras)
-    words = sum(len(p.text.split()) for p in paras)
-    before = "\n".join(p.text for p in paras[:3])[:600]
-    for i, p in enumerate(paras):
-        h, rep = humanize(p.text)
-        sink.append(rep)
-        style = p.style
-        for run in list(p.runs):                       # clear old runs
-            run.text = ""
-        if p.runs:
-            p.runs[0].text = h                         # keep first run's formatting
-        else:
-            p.add_run(h)
-        p.style = style
+_WORD_CONTENT_TYPES = {
+    f"application/vnd.openxmlformats-officedocument.wordprocessingml.{kind}+xml": label
+    for kind, label in {
+        "document.main": "Document body (including tables)",
+        "header": "Headers",
+        "footer": "Footers",
+        "footnotes": "Footnotes",
+        "endnotes": "Endnotes",
+    }.items()
+}
+_WML = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+_XML_SPACE = "{http://www.w3.org/XML/1998/namespace}space"
+_DIFF_TOKENS = re.compile(r"\w+|\s+|[^\w\s]")
+_NUMBERS = re.compile(r"\d+(?:[.,]\d+)*")
+_REFERENCES = re.compile(r"https?://[^\s<>]+|\b[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}|\[\d[0-9,;\s–-]*\]|\([^()\n]*\b(?:19|20)\d{2}[a-z]?\b[^()\n]*\)")
+_BIBLIOGRAPHY_HEADING = re.compile(
+    r"(?:\d+(?:\.\d+)*[.)]?\s+)?(?:references|bibliography|works cited|literature cited):?"
+)
+
+
+def _word_groups(paragraph, field_depth):
+    """Collect editable text spans without crossing fields, links, breaks or objects."""
+    groups = []
+    group = []
+    for run in paragraph:
+        if run.tag != _WML + "r":
+            if group:
+                groups.append(group)
+                group = []
+            continue
+        properties = run.find(_WML + "rPr")
+        hidden = properties is not None and properties.find(_WML + "vanish") is not None
+        for node in run:
+            if node.tag == _WML + "rPr":
+                continue
+            if node.tag == _WML + "t" and not field_depth and not hidden:
+                if node.text:
+                    group.append(node)
+                continue
+            if group:
+                groups.append(group)
+                group = []
+            if node.tag == _WML + "fldChar":
+                kind = node.get(_WML + "fldCharType")
+                if kind == "begin":
+                    field_depth += 1
+                elif kind == "end":
+                    field_depth = max(0, field_depth - 1)
+    if group:
+        groups.append(group)
+    return groups, field_depth
+
+
+def _word_chunks(text, max_words=300):
+    """Yield bounded chunks, preferring sentence breaks and retaining separators."""
+    words = list(re.finditer(r"\S+", text))
+    if not words:
+        yield text
+        return
+    start = index = 0
+    while index + max_words < len(words):
+        limit = index + max_words
+        for boundary in range(limit, index + max_words // 2, -1):
+            if words[boundary - 1].group().rstrip("\"'”’)]").endswith((".", "!", "?")):
+                limit = boundary
+                break
+        end = words[limit].start()
+        yield text[start:end]
+        start, index = end, limit
+    yield text[start:]
+
+
+def _update_word_runs(nodes, before, after):
+    """Keep unchanged text in its original styled run; edit only the text nodes."""
+    old = _DIFF_TOKENS.findall(before)
+    new = _DIFF_TOKENS.findall(after)
+    old_offsets = [0]
+    run_offsets = [0]
+    for token in old:
+        old_offsets.append(old_offsets[-1] + len(token))
+    for node in nodes:
+        run_offsets.append(run_offsets[-1] + len(node.text))
+
+    output = [[] for _ in nodes]
+    for op, i, j, start, end in SequenceMatcher(None, old, new).get_opcodes():
+        left, right = old_offsets[i], old_offsets[j]
+        run = min(bisect_right(run_offsets, left) - 1, len(nodes) - 1)
+        if op == "equal":
+            while left < right:
+                stop = min(right, run_offsets[run + 1])
+                output[run].append(before[left:stop])
+                left = stop
+                run += 1
+        elif op != "delete":
+            output[run].append("".join(new[start:end]))
+    for node, pieces in zip(nodes, output):
+        replacement = "".join(pieces)
+        if replacement != node.text:
+            node.text = replacement
+            if replacement and (replacement[0].isspace() or replacement[-1].isspace()):
+                node.set(_XML_SPACE, "preserve")
+
+
+def _do_docx(name, blob, humanize, sink, progress=None, coverage=None, protect_bibliography=False):
+    from docx.oxml import parse_xml
+    from lxml.etree import tostring
+
+    coverage = {} if coverage is None else coverage
+    output = io.BytesIO()
+    words = 0
+    paragraphs = []
+    roots = {}
+    previews = []
+    with zipfile.ZipFile(io.BytesIO(blob)) as source:
+        manifest = parse_xml(source.read("[Content_Types].xml"))
+        parts = [
+            (entry.get("PartName").lstrip("/"), _WORD_CONTENT_TYPES[entry.get("ContentType")])
+            for entry in manifest if entry.get("ContentType") in _WORD_CONTENT_TYPES
+        ]
+        if not any(label == "Document body (including tables)" for _, label in parts):
+            raise ValueError("No Word document body found")
+        for path, label in parts:
+            root = roots[path] = parse_xml(source.read(path))
+            counts = coverage.setdefault(label, WordCoverage())
+            depth = 0
+            in_bibliography = False
+            for paragraph in root.iter(_WML + "p"):
+                counts.scanned += 1
+                groups, depth = _word_groups(paragraph, depth)
+                group_texts = ["".join(node.text for node in nodes) for nodes in groups]
+                words += sum(len(text.split()) for text in group_texts)
+                if protect_bibliography:
+                    title = " ".join(group_texts).strip().lower()
+                    style_node = paragraph.find(f"{_WML}pPr/{_WML}pStyle")
+                    style = style_node.get(_WML + "val", "").lower() if style_node is not None else ""
+                    if _BIBLIOGRAPHY_HEADING.fullmatch(title):
+                        in_bibliography = True
+                    elif style.startswith("heading") or re.match(r"appendix(?:\s+[a-z\d])?(?:[:.\s]|$)", title):
+                        in_bibliography = False
+                    if in_bibliography or style.startswith("bibliography"):
+                        continue
+                editable = []
+                for nodes, text in zip(groups, group_texts):
+                    chunks = list(_word_chunks(text))
+                    if any(_eligible_word_chunk(chunk) for chunk in chunks):
+                        editable.append((nodes, text, chunks))
+                if editable:
+                    paragraphs.append((path, counts, editable))
+
+        changed_parts = set()
+        total = sum(_eligible_word_chunk(chunk) for _, _, groups in paragraphs
+                    for _, _, chunks in groups for chunk in chunks)
+        done = 0
         if progress:
-            progress(i + 1, total)
-    after = "\n".join(p.text for p in paras[:3])[:600]
-    buf = io.BytesIO()
-    doc.save(buf)
-    return buf.getvalue(), words, before, after
+            progress(0, total)
+        for path, counts, groups in paragraphs:
+            counts.reviewed += 1
+            revised = False
+            for nodes, before, chunks in groups:
+                rewritten = []
+                for chunk in chunks:
+                    previous = counts.chunks
+                    rewritten.append(_review_word_chunk(chunk, humanize, sink, counts))
+                    if counts.chunks != previous:
+                        done += 1
+                        if progress:
+                            progress(done, total)
+                after = "".join(rewritten)
+                if before != after:
+                    revised = True
+                    _update_word_runs(nodes, before, after)
+                    previews.append((before.strip()[:190], after.strip()[:190]))
+            if revised:
+                counts.revised += 1
+                changed_parts.add(path)
+
+        if not changed_parts:
+            return blob, words, "", ""
+        with zipfile.ZipFile(output, "w") as archive:
+            archive.comment = source.comment
+            for entry in source.infolist():
+                data = (tostring(roots[entry.filename], encoding="UTF-8", xml_declaration=True)
+                        if entry.filename in changed_parts else source.read(entry))
+                archive.writestr(entry, data)
+
+    examples = [previews[i] for i in sorted({0, len(previews) // 2, len(previews) - 1})]
+    return output.getvalue(), words, "\n\n".join(p[0] for p in examples), "\n\n".join(p[1] for p in examples)
 
 
-_BLOCK_C = re.compile(r"/\*(.*?)\*/", re.DOTALL)
+def _eligible_word_chunk(text):
+    return len(re.findall(r"[^\W\d_]+", text)) >= 2
 
 
-def _sub_body(m, humanize, sink, count):
-    body = m.group(1)
-    if not _looks_prose(body):
-        return body
-    h, rep = humanize(body.strip())
-    sink.append(rep)
-    count[0] += 1
-    return " " + h + " "
+def _review_word_chunk(chunk, humanize, sink, counts):
+    prose = chunk.strip()
+    if not _eligible_word_chunk(prose):
+        return chunk
+    counts.chunks += 1
+    revised, report = humanize(prose)
+    revised = revised.strip()
+    if not prose.endswith((".", "!", "?")) and revised.endswith("."):
+        revised = revised[:-1]
+    if (not revised or revised == prose or _NUMBERS.findall(prose) != _NUMBERS.findall(revised)
+            or _REFERENCES.findall(prose) != _REFERENCES.findall(revised)):
+        return chunk
+    sink.append(report)
+    left = len(chunk) - len(chunk.lstrip())
+    return chunk[:left] + revised + chunk[left + len(prose):]
+
+
+_COMMENT = re.compile(
+    r"(?P<block>/\*|<!--)(?P<body>[^\r\n]*?)(?P<close>\*/|-->)|"
+    r"(?P<line>//+|#+|--+)(?P<tail>[^\r\n]*)"
+)
+_CODE_DIRECTIVE = re.compile(
+    r"^(?:[!@*#]|type\s*:|(?:noqa|fmt|pylint|ruff|pyright|mypy|eslint|tslint|"
+    r"nosec|pragma|coding|shellcheck|region|endregion|go:|nolint|sourceMappingURL)\b)",
+    re.IGNORECASE,
+)
+
+
+def revise_code_comments(name, text, humanize):
+    """Edit lexer-identified prose comments, preserving all other source slices."""
+    if _ext(name) in {"py", "pyw"}:
+        offsets = [0, *(match.end() for match in re.finditer("\n", text))]
+        try:
+            tokens = list(tokenize.generate_tokens(io.StringIO(text).readline))
+        except (tokenize.TokenError, SyntaxError) as error:
+            raise ValueError("Python source could not be tokenized safely") from error
+        if any(token.type == tokenize.ERRORTOKEN for token in tokens):
+            raise ValueError("Python source could not be tokenized safely")
+        comments = ((offsets[token.start[0] - 1] + token.start[1], token.string)
+                    for token in tokens if token.type == tokenize.COMMENT)
+    else:
+        from pygments.lexers import get_lexer_for_filename
+        from pygments.token import Comment
+
+        lexer = get_lexer_for_filename(name, text)
+        comments = ((offset, value) for offset, kind, value in lexer.get_tokens_unprocessed(text)
+                    if kind in Comment and kind not in Comment.Preproc and kind not in Comment.Hashbang)
+
+    parts = []
+    reports = []
+    cursor = 0
+    for offset, token in comments:
+        comment = token.rstrip("\r\n")
+        match = _COMMENT.fullmatch(comment)
+        if not match or offset < cursor or text[offset:offset + len(token)] != token:
+            continue
+        group = "body" if match.group("block") else "tail"
+        body = match[group]
+        prose = body.strip()
+        if not _looks_prose(prose) or _CODE_DIRECTIVE.match(prose):
+            continue
+        revised, report = humanize(prose)
+        revised = revised.strip()
+        close = match["close"]
+        if (not revised or revised == prose or "\r" in revised or "\n" in revised
+                or revised.endswith("\\") or (close and close in revised)
+                or (close == "-->" and "--" in revised)):
+            continue
+        start = offset + match.start(group) + len(body) - len(body.lstrip())
+        parts.extend((text[cursor:start], revised))
+        cursor = start + len(prose)
+        reports.append(report)
+    parts.append(text[cursor:])
+    return "".join(parts), reports
 
 
 def _do_code(name: str, blob: bytes, humanize, sink, progress=None):
-    """Humanize comments only — executable code stays untouched."""
-    ext = _ext(name)
-    text = blob.decode("utf-8", errors="replace")
-    count = [0]
-
-    if ext in _HASH:
-        text = re.sub(r"#([^\n]+)",
-                      lambda m: "#" + _sub_body(m, humanize, sink, count), text)
-    if ext in _DASH:
-        text = re.sub(r"--([^\n]+)",
-                      lambda m: "--" + _sub_body(m, humanize, sink, count), text)
-    if ext in _HTML:
-        text = re.sub(r"<!--(.*?)-->",
-                      lambda m: "<!--" + _sub_body(m, humanize, sink, count) + "-->",
-                      text, flags=re.DOTALL)
-    if ext in _SLASH or ext == "css":
-        text = _BLOCK_C.sub(
-            lambda m: "/*" + _sub_body(m, humanize, sink, count) + "*/", text)
-        text = re.sub(r"//([^\n]+)",
-                      lambda m: "//" + _sub_body(m, humanize, sink, count), text)
-    return text.encode("utf-8"), len(text.split()), "", ""
+    encoding = "utf-8-sig" if blob.startswith(b"\xef\xbb\xbf") else "utf-8"
+    if _ext(name) in {"py", "pyw"}:
+        encoding = tokenize.detect_encoding(io.BytesIO(blob).readline)[0]
+    text = blob.decode(encoding)
+    revised, reports = revise_code_comments(name, text, humanize)
+    sink.extend(reports)
+    return revised.encode(encoding), len(text.split()), text[:600], revised[:600]
 
 
 _HANDLERS = [
@@ -271,68 +540,152 @@ def _handler_for(ext: str):
     return None
 
 
+def _archive_entries(blob):
+    """Read a bounded archive before processing so a failure preserves it whole."""
+    with zipfile.ZipFile(io.BytesIO(blob)) as source:
+        entries = source.infolist()
+        if len(entries) > 5000 or sum(entry.file_size for entry in entries) > 100 * 1024 * 1024:
+            raise ValueError("ZIP exceeds 5,000 entries or 100 MiB uncompressed")
+        names = set()
+        files = set()
+        directories = set()
+        members = []
+        for entry in entries:
+            path = entry.filename.replace("\\", "/")
+            pieces = path.rstrip("/").split("/")
+            key = "/".join(pieces).casefold()
+            if ("\x00" in entry.orig_filename or key in names
+                    or any(part in {"", ".", ".."} or ":" in part or part.endswith((".", " ")) for part in pieces)):
+                raise ValueError("ZIP contains ambiguous or invalid member paths")
+            parents = {"/".join(pieces[:depth]).casefold() for depth in range(1, len(pieces))}
+            if parents & files or (not path.endswith("/") and key in directories):
+                raise ValueError("ZIP contains conflicting file and folder paths")
+            names.add(key)
+            directories.update(parents)
+            if path.endswith("/"):
+                directories.add(key)
+            else:
+                files.add(key)
+            members.append((path, source.read(entry)))
+        return members
+
+
 # ---------------------------------------------------------------------------
 # Entry point
 # ---------------------------------------------------------------------------
 
-def process_files(uploads, humanize, progress=None):
+def process_files(uploads, humanize, progress=None, *, word_copyedit=None):
     """uploads: list of (filename, bytes). humanize: fn(text) -> (text, report).
 
+    Pass word_copyedit to use a separate editorial pass for Word files.
     Returns (zip_bytes, results:list[FileResult], total_changes:int).
     """
     results: list[FileResult] = []
     sink: list = []
     out_buf = io.BytesIO()
-    processed: list[tuple[str, bytes, str]] = []       # (arcname, data, label)
+    processed: list[tuple[str, bytes]] = []
+    paths = set()
+    archive_prefixes = set()
 
-    def handle(name, blob, prefix=""):
+    def store(path, data):
+        candidate = path
+        stem, dot, extension = path.rpartition(".")
+        if not dot or "/" in extension:
+            stem, dot, extension = path, "", ""
+        suffix = 2
+        while candidate.casefold() in paths:
+            candidate = f"{stem}_{suffix}{dot}{extension}"
+            suffix += 1
+        paths.add(candidate.casefold())
+        processed.append((candidate, data))
+        return candidate
+
+    def handle(name, blob, index, prefix=""):
         label = f"{prefix} → {name}" if prefix else name
+        arc = f"{prefix}/{name}" if prefix else name
         fn = _handler_for(_ext(name))
         if fn is None:
-            processed.append((f"{prefix}/{name}" if prefix else name, blob, "preserved"))
+            store(arc, blob)
             results.append(FileResult(label, b"", status="Ready in ZIP (Preserved Untouched)",
                                       untouched=True))
             return
+        coverage = {}
+        file_reports = []
         try:
-            new_bytes, words, pb, pa = fn(name, blob, humanize, sink)
+            if fn is _do_docx:
+                if progress:
+                    progress(index, len(uploads), label, "inspecting Word document structure")
+
+                def word_progress(done, total):
+                    if progress and (done == total or done % max(1, total // 100) == 0):
+                        action = "copyediting and checking" if word_copyedit else "reviewing"
+                        progress(index, len(uploads), label, f"{action} Word text chunks {done:,}/{total:,}")
+
+                new_bytes, words, pb, pa = fn(
+                    name, blob, word_copyedit or humanize, file_reports, word_progress, coverage,
+                    protect_bibliography=word_copyedit is not None,
+                )
+            else:
+                new_bytes, words, pb, pa = fn(name, blob, humanize, file_reports)
         except Exception as exc:                        # never lose a file
-            processed.append((f"{prefix}/{name}" if prefix else name, blob, "preserved"))
+            store(arc, blob)
             results.append(FileResult(label, b"", status=f"Preserved (error: {exc})",
                                       untouched=True))
             return
-        arc = f"{prefix}/{name}" if prefix else name
-        stem, dot, x = arc.rpartition(".")
-        arc_h = f"{stem}_humanized.{x}" if dot else arc + "_humanized"
-        processed.append((arc_h, new_bytes, "humanized"))
-        results.append(FileResult(label, new_bytes, words,
-                                  status="Ready in ZIP" + (" (Humanized in ZIP)" if prefix else ""),
+        sink.extend(file_reports)
+        if coverage and not any(part.reviewed for part in coverage.values()):
+            store(arc, blob)
+            results.append(FileResult(label, b"", words, status="No editable prose found",
+                                      untouched=True, coverage=coverage))
+            return
+        stem, dot, x = name.rpartition(".")
+        arc_h = store(arc if prefix else f"{stem}_humanized.{x}", new_bytes)
+        status = "Ready in ZIP" + (" (Humanized in ZIP)" if prefix else "")
+        if new_bytes == blob:
+            status = "Reviewed · no edits applied"
+        results.append(FileResult(label, b"" if prefix else new_bytes, words, status=status,
+                                  changes=sum(len(report.changes) for report in file_reports),
                                   preview_before=pb, preview_after=pa,
-                                  output_name=arc_h))
+                                  output_name=arc_h, coverage=coverage))
 
     n = len(uploads)
     for i, (fname, blob) in enumerate(uploads):
+        fname = fname.replace("\\", "/").rsplit("/", 1)[-1]
+        if fname in {"", ".", ".."} or ":" in fname:
+            fname = "upload"
         if progress:
             progress(i, n, fname, "detecting")
         is_zip = blob[:4] == b"PK\x03\x04" and _ext(fname) not in DOCX_EXTS | XLSX_EXTS
         if _ext(fname) == "zip" or is_zip:
             try:
-                zin = zipfile.ZipFile(io.BytesIO(blob))
-            except zipfile.BadZipFile:
-                handle(fname, blob)
+                members = _archive_entries(blob)
+            except (ValueError, RuntimeError, OSError, EOFError, zlib.error, zipfile.BadZipFile) as exc:
+                store(fname, blob)
+                results.append(FileResult(fname, b"", status=f"Archive preserved ({exc})", untouched=True))
                 continue
-            for info in zin.infolist():
-                if info.is_dir():
+            prefix = fname
+            suffix = 2
+            while prefix.casefold() in archive_prefixes:
+                prefix = f"{fname}_{suffix}"
+                suffix += 1
+            archive_prefixes.add(prefix.casefold())
+            if not members:
+                store(fname, blob)
+                results.append(FileResult(fname, b"", status="Empty archive preserved", untouched=True))
+            for path, data in members:
+                if path.endswith("/"):
+                    store(f"{prefix}/{path}", data)
                     continue
                 if progress:
-                    progress(i, n, f"{fname} → {info.filename}", "humanizing")
-                handle(info.filename, zin.read(info), prefix=fname)
+                    progress(i, n, f"{fname} → {path}", "humanizing")
+                handle(path, data, i, prefix=prefix)
             continue
         if progress:
             progress(i, n, fname, "humanizing")
-        handle(fname, blob)
+        handle(fname, blob, i)
 
     with zipfile.ZipFile(out_buf, "w", zipfile.ZIP_DEFLATED) as zout:
-        for arc, data, _kind in processed:
+        for arc, data in processed:
             zout.writestr(arc, data)
 
     total_changes = sum(len(r.changes) for r in sink)

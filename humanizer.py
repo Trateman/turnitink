@@ -30,7 +30,8 @@ from dataclasses import dataclass, field
 # NLP stack
 # ---------------------------------------------------------------------------
 import nltk
-from nltk import pos_tag, sent_tokenize, word_tokenize
+from nltk import pos_tag, sent_tokenize
+from nltk.tokenize import TreebankWordTokenizer
 from lemminflect import getInflection, getLemma
 
 
@@ -465,11 +466,18 @@ _PENN_TO_UPOS = {
 }
 
 
+_SPAN_TOKENIZER = TreebankWordTokenizer()
+
+
+def _tagged_spans(text):
+    spans = list(_SPAN_TOKENIZER.span_tokenize(text))
+    return list(zip(pos_tag([text[start:end] for start, end in spans]), spans))
+
+
 def _synonyms(text: str, style: str, rng: random.Random, p: float,
               protected: set[str], changes: list) -> str:
     try:
-        tokens = word_tokenize(text)
-        tagged = pos_tag(tokens)
+        tagged = _tagged_spans(text)
     except Exception:
         return text
     table = dict(CURATED)
@@ -478,58 +486,52 @@ def _synonyms(text: str, style: str, rng: random.Random, p: float,
     else:
         table.update(CASUAL_ONLY)
     out = []
+    cursor = 0
     swapped = 0
     cap = max(14, int(len(tagged) * 0.15))   # scale coverage with text length
-    for tok, penn in tagged:
+    for (tok, penn), (start, end) in tagged:
         lower = tok.lower()
         upos = _PENN_TO_UPOS.get(penn)
         if (
-            tok.isalpha() and upos and len(lower) >= 3
+            tok.isalpha() and upos and penn not in {"NNP", "NNPS"} and len(lower) >= 3
             and lower not in STOPWORDS and lower not in protected
             and lower not in AI_WORDS and swapped < cap
             and rng.random() < p * 0.75
         ):
-            lemma = getLemma(lower, upos)[0]
+            lemma = (getLemma(lower, upos) or (lower,))[0]
             repl_base = table.get((lemma, upos)) or table.get((lower, upos))
             if repl_base:
-                inflected = getInflection(repl_base, tag=penn)[0]
+                inflected = (getInflection(repl_base, tag=penn) or (tok,))[0]
                 if inflected.lower() != lower:
-                    out.append(_preserve_case(tok, inflected))
+                    replacement = _preserve_case(tok, inflected)
+                    out.extend((text[cursor:start], replacement))
+                    cursor = end
                     swapped += 1
-                    changes.append(f"synonym: '{tok}' -> '{_preserve_case(tok, inflected)}'")
-                    continue
-        out.append(tok)
-    text = " ".join(out)
-    text = re.sub(r"\s+([,.;:!?%'”’])", r"\1", text)
-    text = re.sub(r"([“‘(\[])\s+", r"\1", text)
-    text = text.replace(" n't", "n't").replace(" ’", "’").replace(" 's", "'s")
-    return text
+                    changes.append(f"synonym: '{tok}' -> '{replacement}'")
+    out.append(text[cursor:])
+    return "".join(out)
 
 
 def _determiners(text: str, rng: random.Random, p: float, changes: list) -> str:
     """the -> this, only before singular nouns (number-safe)."""
     try:
-        tokens = word_tokenize(text)
-        tagged = pos_tag(tokens)
+        tagged = _tagged_spans(text)
     except Exception:
         return text
     out = []
-    for i, (tok, penn) in enumerate(tagged):
+    cursor = 0
+    for i, ((tok, _), (start, end)) in enumerate(tagged):
         if (
             tok.lower() == "the" and i + 1 < len(tagged)
-            and tagged[i + 1][1] in ("NN", "NNP", "JJ", "RB")
+            and tagged[i + 1][0][1] == "NN"
+            and tagged[i + 1][0][0].islower()
             and rng.random() < p * 0.15
         ):
-            nxt = tagged[i + 1][0].lower()
-            if not nxt.endswith("s"):
-                out.append(_preserve_case(tok, "this"))
-                changes.append("determiner: 'the' -> 'this'")
-                continue
-        out.append(tok)
-    text = " ".join(out)
-    text = re.sub(r"\s+([,.;:!?%'”’])", r"\1", text)
-    text = text.replace(" n't", "n't").replace(" ’", "’").replace(" 's", "'s")
-    return text
+            out.extend((text[cursor:start], _preserve_case(tok, "this")))
+            cursor = end
+            changes.append("determiner: 'the' -> 'this'")
+    out.append(text[cursor:])
+    return "".join(out)
 
 
 _REL_REL = re.compile(
@@ -723,5 +725,127 @@ def humanize(
         sents = _vary_openers(sents, rng, p, rep.changes)
 
     result = _unmask_abbrevs(_polish(" ".join(sents)))
+    anchors = _manuscript_anchor_pattern(protected)
+    if anchors.findall(text) != anchors.findall(result):
+        result, checked = copyedit_manuscript(text, protected, rewrite=flags.get("Phrase Rewriting", True))
+        rep.changes = checked.changes
     rep.after = signals(result)
     return result, rep
+
+
+# These edits target wording and obvious repetition without swapping technical
+# terms, changing register, or adding new connections between claims.
+_MANUSCRIPT_EDITS = {
+    "at the present time": "currently",
+    "at this point in time": "now",
+    "by means of": "using",
+    "despite the fact that": "although",
+    "due to the fact that": "because",
+    "for the purpose of": "for",
+    "in close proximity to": "near",
+    "in spite of the fact that": "although",
+    "in the event that": "if",
+    "in the vicinity of": "near",
+    "in view of the fact that": "because",
+    "is in agreement with": "agrees with",
+    "are in agreement with": "agree with",
+    "make an assessment of": "assess",
+    "make use of": "use",
+    "on a daily basis": "daily",
+    "on a weekly basis": "weekly",
+    "prior to": "before",
+    "subsequent to": "after",
+    "take into consideration": "consider",
+    "takes into consideration": "considers",
+    "utilize": "use",
+    "utilized": "used",
+    "utilizes": "uses",
+    "utilizing": "using",
+    "with regard to": "regarding",
+    "with respect to": "regarding",
+}
+_MANUSCRIPT_WORDING = re.compile(
+    r"\b(?:" + "|".join(map(re.escape, _MANUSCRIPT_EDITS)) + r")\b", re.IGNORECASE,
+)
+_REPEATED_ARTICLE = re.compile(r"\b(a|an|the)[ \t]+\1\b", re.IGNORECASE)
+_MANUSCRIPT_ANCHORS = (
+    r'https?://[^\s<>]+|[\w.+-]+@[\w.-]+\.[a-z]{2,}|\b10\.\d{4,9}/\S+|'
+    r'“[^”\r\n]*”|‘[^’\r\n]*’|"[^"\r\n]*"|(?<!\w)\'[^\'\r\n]+\'(?!\w)|'
+    r'\[[^\]\r\n]*\d[^\]\r\n]*\]|\([^()\r\n]*\d[^()\r\n]*\)|'
+    r'(?<!\w)[+−±-]?\d+(?:[.,]\d+)*'
+    r'(?:[ \t]*(?:[‐‑–—−±-]|to)[ \t]*\d+(?:[.,]\d+)*)?(?:[ \t]?[%‰])?'
+)
+_CLAIM_QUALIFIERS = re.compile(
+    r"\b(?:no|not|never|neither|nor|without|cannot|may|might|can|could|should|"
+    r"must|possibly|likely|unlikely|approximately|estimated|reported|"
+    r"only|all|none|some|most|few|fewer|at least|at most|significant(?:ly)?)\b|n[’']t\b",
+    re.IGNORECASE,
+)
+
+
+def _manuscript_anchor_pattern(protected):
+    terms = sorted({term.strip() for term in (protected or []) if term.strip()}, key=len, reverse=True)
+    pattern = _MANUSCRIPT_ANCHORS
+    if terms:
+        pattern = r"(?<!\w)(?:" + "|".join(map(re.escape, terms)) + r")(?!\w)|" + pattern
+    return re.compile(pattern, re.IGNORECASE)
+
+
+def copyedit_manuscript(
+    text: str, protected: list[str] | None = None, *, rewrite: bool = True,
+) -> tuple[str, Report]:
+    """Propose targeted edits, then review each sentence for changed evidence."""
+    anchors = _manuscript_anchor_pattern(protected)
+    spans = [match.span() for match in anchors.finditer(text)]
+    report = Report()
+    result = []
+    cursor = 0
+
+    for masked in _sentences(_mask_abbrevs(text)):
+        sentence = _unmask_abbrevs(masked)
+        start = text.find(sentence, cursor)
+        if start < 0:
+            continue
+        end = start + len(sentence)
+        result.append(text[cursor:start])
+        parts = []
+        proposed = []
+        last = 0
+        for left, right in spans:
+            if right <= start:
+                continue
+            if left >= end:
+                break
+            local_start = max(0, left - start)
+            local_end = min(len(sentence), right - start)
+            parts.append(_copyedit_prose(sentence[last:local_start], proposed, rewrite))
+            parts.append(sentence[local_start:local_end])
+            last = local_end
+        parts.append(_copyedit_prose(sentence[last:], proposed, rewrite))
+        candidate = "".join(parts)
+
+        if (anchors.findall(sentence) == anchors.findall(candidate)
+                and _CLAIM_QUALIFIERS.findall(sentence.lower()) == _CLAIM_QUALIFIERS.findall(candidate.lower())):
+            result.append(candidate)
+            report.changes.extend(proposed)
+        else:
+            result.append(sentence)
+        cursor = end
+
+    result.append(text[cursor:])
+    return "".join(result), report
+
+
+def _copyedit_prose(text, changes, rewrite):
+    def replace(match):
+        original = match.group()
+        # Preserve title-cased names, headings and all-caps tokens.
+        if original[1:] != original[1:].lower():
+            return original
+        replacement = _MANUSCRIPT_EDITS.get(original.lower(), match.group(1) if match.lastindex else original)
+        replacement = _preserve_case(original, replacement)
+        changes.append(f"copyedit: '{original}' -> '{replacement}'")
+        return replacement
+
+    clean = _MANUSCRIPT_WORDING.sub(replace, text) if rewrite else text
+    return _REPEATED_ARTICLE.sub(replace, clean)
