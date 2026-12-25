@@ -75,3 +75,69 @@ def _escape_bib(value):
 
 def export_json(references):
     return json.dumps([asdict(ref) for ref in references], ensure_ascii=False, indent=2)
+
+
+def citation_marker(reference: Reference, style: str = "author-date", number: int = 1) -> str:
+    """Return an in-text marker built only from the supplied reference details."""
+    style = style.strip().lower()
+    if style in {"author-date", "author date"}:
+        return reference.citation
+    if style == "numbered":
+        return f"[{number}]"
+    if style == "latex":
+        return rf"\cite{{{reference.key}}}"
+    raise ValueError("Choose author-date, numbered, or LaTeX citation style.")
+
+
+def _sentence_spans(text: str):
+    from humanizer import _mask_abbrevs, _sentences, _unmask_abbrevs
+
+    spans, cursor = [], 0
+    for masked in _sentences(_mask_abbrevs(text)):
+        sentence = _unmask_abbrevs(masked)
+        start = text.find(sentence, cursor)
+        if start < 0:
+            continue
+        end = start + len(sentence)
+        spans.append((start, end, sentence))
+        cursor = end
+    return spans
+
+
+def draft_sentences(text: str) -> list[str]:
+    """Split a pasted draft into sentences without breaking common abbreviations."""
+    return [sentence.strip() for _, _, sentence in _sentence_spans(text or "") if sentence.strip()]
+
+
+def _append_citation(sentence: str, marker: str) -> str:
+    stripped = sentence.rstrip()
+    trailing = sentence[len(stripped):]
+    if not stripped:
+        return sentence
+    if stripped.endswith(("...", "…")):
+        return stripped + f" {marker}." + trailing
+    if stripped.endswith((".", "!", "?")):
+        return stripped[:-1].rstrip() + f" {marker}" + stripped[-1] + trailing
+    if stripped.endswith(('"', "'", "”", "’", ")", "]")):
+        return stripped + f" {marker}." + trailing
+    return stripped + f" {marker}." + trailing
+
+
+def insert_citation(text: str, reference: Reference, style: str = "author-date",
+                    sentence_index: int = 0, number: int = 1):
+    """Insert a marker before the final punctuation of one selected sentence.
+
+    Returns (new_text, marker, inserted). If the marker already appears in that
+    sentence, the text is returned unchanged and inserted is False.
+    """
+    spans = _sentence_spans(text or "")
+    if not spans:
+        raise ValueError("Paste a draft that contains at least one sentence.")
+    if not 0 <= sentence_index < len(spans):
+        raise ValueError("Choose a sentence from the draft.")
+    marker = citation_marker(reference, style, number)
+    start, end, sentence = spans[sentence_index]
+    if marker in sentence:
+        return text, marker, False
+    revised = _append_citation(sentence, marker)
+    return text[:start] + revised + text[end:], marker, True

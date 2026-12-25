@@ -7,12 +7,12 @@ independently tested. `docs/app.html` embeds a remote app. The demo in
 
 | Workflow | TurnitInk | Differences from the reference |
 | --- | --- | --- |
-| Drafts | Three styles, intensity, protected phrases, exact-count option, editable revision and inline comparison | No author-sample matching or technical preset. Standard suggestions can differ between runs. |
+| Drafts | Three styles, four intensity profiles, independent wording, structure and tone controls, synonym alignment, 14 rule switches, repeatable edits, JSON or comma protected phrases, exact-count option and inline comparison | No author-sample cloning or technical preset. Standard suggestions can differ between runs unless a seed is set. Voice matching only sets surface controls. |
 | Writing report | Downloadable sentence lengths, recurring openings and phrases | Descriptive statistics only. No authorship probabilities or web search. |
-| Documents | Word coverage, Markdown, LaTeX, Excel, delimited text, source and ZIP batches with selectable previews | No PDF conversion. Word pagination can change. Markdown and LaTeX handling is conservative, not a full parser. |
-| References | Author–date, numbered and LaTeX markers, BibTeX and JSON from user-entered sources | No automatic reference discovery. The reference API’s sample bibliography explicitly contains placeholders. |
+| Documents | Word coverage, Markdown, LaTeX, Excel, delimited text, source and ZIP batches with selectable previews; reference sections protected in both Word modes; corrupt files named in errors | No PDF conversion. Word pagination can change. Markdown and LaTeX handling is conservative, not a full parser. |
+| References | Author–date, numbered and LaTeX markers, in-text citation insertion into a pasted draft, BibTeX and JSON from user-entered sources | No automatic reference discovery or placeholder generation. The reference API's sample bibliography explicitly contains placeholders. |
 | Code | Lexer-based editing of single-line comments | No developer personas or docstring removal. Python docstrings can be read at runtime. |
-| Comparison | Vocabulary overlap, term-frequency cosine and exact five-word overlap | Two pasted passages only. No external corpus or semantic matching. |
+| Comparison | Vocabulary overlap, word-frequency cosine, 5-gram overlap, Winnowing fingerprints, TF-IDF cosine, LCS match, matching passages and an overlap band | Two pasted passages only. No external corpus, semantic matching or originality verdict. |
 | Deployment | Streamlit with session state | No enterprise API, payment or clustered routing layer. |
 
 ## Audit findings
@@ -26,12 +26,28 @@ independently tested. `docs/app.html` embeds a remote app. The demo in
   counts by the larger draft length. Moving lines manually can count as edits.
   The summary reflects manual changes; automatic details refer to engine output.
 - **Stale state:** Changed document settings now invalidate previous downloads.
-  Drafts survive tool navigation within the session. Clear draft removes the
-  associated report. A new revision replaces manual edits.
+  Removing the last upload clears the old batch. Drafts survive tool navigation
+  within the session. Clear draft removes the associated report. A new revision
+  replaces manual edits.
+- **Document safety:** Standard Word rewriting now skips reference sections as
+  well as Careful mode. Corrupt Word files and unreadable archives are preserved
+  and named in the interface instead of being passed through silently.
+- **Advanced controls:** Wording, Structure and Tone are independent strengths.
+  Synonym alignment controls vocabulary swaps separately; phrase cleanup is
+  split into cliché removal and wordy-phrase shortening. Protected terms can be
+  typed or imported from JSON. A pasted writing sample can calibrate style,
+  Tone and Split from, with an undo action.
+- **Comparisons:** The checker now exposes six overlap measures, matching
+  passage excerpts, coverage, an overlap band and a downloadable report. These
+  remain descriptive pairwise metrics, not a Turnitin score.
+- **Citations:** Verified references can be inserted at the end of a chosen
+  sentence in three styles. No external AI prompt or invented placeholder is
+  required.
 - **Runtime:** Word copyediting now advances through protected spans rather
   than rescanning earlier ones per sentence. Sparse Excel handling uses
   openpyxl's internal cell map; rerun the sparse-sheet regression when upgrading.
   Batch totals use per-file counts rather than retaining every report.
 - **Remaining limits:** ZIP limits apply per archive; processing large batches
   still requires memory for input and output. Very long single-line comparisons
-  use difflib's common-token heuristic, so highlights may be approximate.
+  use difflib's common-token heuristic, so highlights may be approximate. LCS
+  and passage comparison use a block-based fallback for very large pairs.

@@ -10,6 +10,48 @@ from review import revision_diff, writing_report
 
 
 class ReviewTests(unittest.TestCase):
+    def test_structure_only(self):
+        flags = {"Seed": 0, "Wording": 0, "Tone": 0, "Sentence Fusion": False}
+        source = "The report was reviewed by the team. To reduce costs, we utilize shared equipment."
+        result, _ = humanize(source, 100, flags)
+        self.assertEqual(result, "The team reviewed the report. We utilize shared equipment to reduce costs.")
+        self.assertEqual(humanize(source, 100, dict(flags, Structure=0))[0], source)
+
+    def test_direct_verbs_and_seed(self):
+        source = "We conducted an analysis of the data. We provided an explanation of the results."
+        flags = {"Seed": 0, "Structure": 0, "Tone": 0}
+        self.assertEqual(humanize(source, 100, flags)[0], "We analyzed the data. We explained the results.")
+        self.assertEqual(humanize(source, 75, flags), humanize(source, 75, flags))
+        locked = humanize(source, 100, {**flags, "Keep word count": True})[0]
+        self.assertEqual(len(locked.split()), len(source.split()))
+        self.assertIn("an analysis of", locked)
+
+    def test_intensity_and_split_threshold(self):
+        text = "We reviewed every case in the study, but the team did not change the criteria."
+        flags = {"Seed": 1, "Tone": 0, "Wording": 0, "Split at": 12}
+        self.assertIn(". But the team", humanize(text, 100, flags)[0])
+        self.assertEqual(humanize(text, 100, {**flags, "Split at": 30})[0], text)
+
+    def test_library_passages(self):
+        examples = [
+            "In order to reduce waiting times, the library introduced a new booking system. "
+            "Furthermore, staff members utilize the system to track reservations and identify unused rooms.\n\n"
+            "In March 2025, the average wait fell from 18 minutes to 12 minutes [1]. "
+            "The pilot did not include weekend visitors. The results suggest that the new system may help, "
+            "but they do not prove that it caused the decline.",
+            "Please bring your library card to the front desk by 4:30 p.m. on Friday. "
+            "If you cannot come in person, email help@example.org. The notice says, “Do not send your PIN.”\n\n"
+            "You can renew up to three books online. DVDs must be returned in person.",
+        ]
+        for seed in range(5):
+            flags = {"Seed": seed, "Tone": 80}
+            first, second = [humanize(text, 100, flags)[0] for text in examples]
+            self.assertIn("library introduced a new booking system to", first)
+            for item in ("March 2025", "18 minutes", "12 minutes [1]", "\n\n", "may help"):
+                self.assertIn(item, first)
+            for item in ("4:30 p.m. on Friday", "help@example.org", "“Do not send your PIN.”\n\n", "DVDs"):
+                self.assertIn(item, second)
+
     def test_zero_preserves_input_and_reports(self):
         text = "  We utilize  tools.\r\n\r\nWe utilize tools.  "
         output, report = humanize(text, 0, {})

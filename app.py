@@ -1,11 +1,7 @@
 """TurnitInk writing studio, built with Streamlit."""
 
-import math
 import mimetypes
-import re
 import time
-import unicodedata
-from collections import Counter
 
 import streamlit as st
 from review import revision_diff, writing_report
@@ -143,7 +139,7 @@ def _clear_all():
 
 # Streamlit deletes widget values when navigating away from their page.
 for draft_key in list(st.session_state):
-    if draft_key.startswith("edit_rule_") or draft_key in {
+    if draft_key.startswith(("edit_rule_", "tune_")) or draft_key in {
         "original_text", "revision_text", "protected_terms", "word_target", "keep_count", "style", "intensity"
     }:
         st.session_state[draft_key] = st.session_state[draft_key]
@@ -166,7 +162,7 @@ with st.sidebar:
         if st.button(
             label,
             key=f"nav_{key}",
-            use_container_width=True,
+            width="stretch",
             type="primary" if active else "secondary",
         ):
             st.session_state.page = key
@@ -241,6 +237,47 @@ def page_home():
     footer()
 
 
+def set_profile():
+    intensity, wording, structure, tone, synonym = {
+        "Light": (30, 80, 20, 30, 70),
+        "Balanced": (75, 100, 75, 65, 85),
+        "Deep": (100, 100, 100, 80, 100),
+        "Structure only": (100, 0, 100, 0, 0),
+    }[st.session_state.tune_profile]
+    st.session_state.update(intensity=intensity, tune_wording=wording,
+                            tune_structure=structure, tune_tone=tone,
+                            tune_synonym=synonym)
+    st.session_state.pop("voice_match", None)
+
+
+def _match_voice():
+    from voice import analyze_voice
+
+    try:
+        profile = analyze_voice(st.session_state.get("voice_sample", ""))
+    except ValueError as error:
+        st.session_state.voice_error = str(error)
+        return
+    st.session_state.voice_previous = (
+        st.session_state.get("style", "Conversational"),
+        st.session_state.get("tune_tone", 65),
+        st.session_state.get("tune_length", 26),
+    )
+    st.session_state.voice_error = ""
+    st.session_state.style = profile.style.capitalize()
+    st.session_state.tune_tone = profile.tone
+    st.session_state.tune_length = profile.split_from
+    st.session_state.voice_match = profile
+
+
+def _undo_voice_match():
+    previous = st.session_state.pop("voice_previous", None)
+    if previous:
+        st.session_state.style, st.session_state.tune_tone, st.session_state.tune_length = previous
+    st.session_state.pop("voice_match", None)
+    st.session_state.voice_error = ""
+
+
 def page_remover():
     st.markdown(
         """
@@ -253,12 +290,16 @@ def page_remover():
         unsafe_allow_html=True,
     )
     with st.container(key="studio_settings", border=True):
-        tone, strength, lock = st.columns([3, 4, 3])
+        tone, profile, strength, lock = st.columns([3, 3, 4, 3])
         style_preset = tone.selectbox(
             "Writing style", ["Conversational", "Academic", "Casual"], key="style",
             help="Choose the tone for both pasted text and uploaded documents.",
         )
-        st.session_state.setdefault("intensity", 75)
+        profile.selectbox("Starting profile", ["Balanced", "Light", "Deep", "Structure only"],
+                          key="tune_profile", on_change=set_profile,
+                          help="Sets intensity and the three advanced strengths. Individual rule switches stay as you set them.")
+        if "intensity" not in st.session_state:
+            set_profile()
         intensity = strength.slider(
             "Rewrite intensity", 0, 100, key="intensity",
             help="Higher values make optional edits more frequent.",
@@ -266,33 +307,103 @@ def page_remover():
         lock.toggle("Keep word count", key="keep_count",
                     help="Skip automatic edits that change the number of whitespace-separated words in a line or Word chunk.")
 
+    from protected import combine_protected_terms, parse_protected_terms
+
     with st.expander("Advanced settings"):
-        protected_raw = st.text_input(
-            "Protected terms (comma-separated)",
-            key="protected_terms",
-            placeholder="e.g. calibration, uncertainty",
-            help="Terms and phrases to preserve during rewriting.",
+        st.caption("Each strength scales the main intensity. At 0% that group is off. These settings apply to direct text and standard document edits.")
+        wording, structure, tone = st.columns(3)
+        flags = {
+            "Wording": wording.slider("Wording strength", 0, 100, key="tune_wording"),
+            "Structure": structure.slider("Structure strength", 0, 100, key="tune_structure"),
+            "Tone": tone.slider("Tone strength", 0, 100, key="tune_tone"),
+        }
+        alignment, threshold, repeat = st.columns(3)
+        flags["Synonym alignment"] = alignment.slider(
+            "Synonym alignment", 0, 100, key="tune_synonym",
+            help="Probability of using a safe synonym when “Vary vocabulary” is on. 0% turns synonym swaps off.",
         )
+        st.session_state.setdefault("tune_length", 26)
+        flags["Split at"] = threshold.slider("Split from (words)", 12, 60, key="tune_length",
+                                           help="Only eligible sentences with a suitable clause boundary can split.")
+        fixed = repeat.toggle("Repeatable edits", key="tune_fixed",
+                              help="Reuse the same random choices for the same input and settings. Leave off to randomize choices each run.")
+        number = repeat.number_input("Variation seed", min_value=0, max_value=999999,
+                                     key="tune_seed", disabled=not fixed)
+        flags["Seed"] = number if fixed else None
+        protect_col, upload_col = st.columns([2, 1])
+        with protect_col:
+            protected_raw = st.text_input(
+                "Protected terms (comma-separated)",
+                key="protected_terms",
+                placeholder="e.g. calibration, uncertainty",
+                help="Terms and phrases to preserve during rewriting.",
+            )
+        with upload_col:
+            uploaded_file = st.file_uploader(
+                "Import terms (.json)",
+                type=["json"],
+                key=f"protected_upload_{st.session_state.get('protected_upload_version', 0)}",
+                help="Upload a JSON list of terms, or an object with a protected_terms list.",
+            )
+        uploaded_terms, upload_error = [], ""
+        if uploaded_file is not None:
+            try:
+                uploaded_terms = parse_protected_terms(uploaded_file.getvalue())
+            except ValueError as error:
+                upload_error = str(error)
+        if upload_error:
+            st.warning(upload_error)
+        elif uploaded_file is not None:
+            if uploaded_terms:
+                st.caption(f"Imported {len(uploaded_terms):,} protected terms from {uploaded_file.name}. Both fields are combined.")
+            else:
+                st.caption(f"{uploaded_file.name} contains no protected terms.")
         cols = st.columns(3)
-        toggle_names = [
-            "Synonym Swapping", "Phrase Rewriting", "Determiner Swapping",
-            "Sentence Fusion", "Transition Injection", "Clause & Word Reorder",
-            "Discourse Rotation", "Contractions Swapping", "N-Gram Chain Breaking",
-            "Relative-Clause Trim",
-        ]
-        flags = {}
-        for i, name in enumerate(toggle_names):
-            with cols[i % 3]:
-                label = {"N-Gram Chain Breaking": "Simplify dashes", "Clause & Word Reorder": "Vary sentence structure",
-                         "Discourse Rotation": "Add closing phrases"}.get(name, name)
-                rule_key = f"edit_rule_{i}"
+        groups = {
+            "Wording": {"Phrase Rewriting": "Simplify clichés", "Tighten wording": "Shorten wordy phrases",
+                        "Synonym Swapping": "Vary vocabulary", "Direct verbs": "Use direct verbs"},
+            "Structure": {"Active voice": "Prefer active voice", "Clause & Word Reorder": "Move introductory clauses",
+                          "Sentence Fusion": "Join short sentences", "Split sentences": "Split long sentences",
+                          "Relative-Clause Trim": "Trim relative clauses"},
+            "Tone": {"Determiner Swapping": "Vary articles", "Contractions Swapping": "Adjust contractions",
+                     "N-Gram Chain Breaking": "Simplify dashes", "Transition Injection": "Add transitions",
+                     "Discourse Rotation": "Add closing phrases"},
+        }
+        for col, (group, rules) in zip(cols, groups.items()):
+            col.markdown(f"**{group}**")
+            for name, label in rules.items():
+                rule_key = f"edit_rule_{name}"
                 st.session_state.setdefault(rule_key, name not in {"Transition Injection", "Discourse Rotation"})
-                flags[name] = st.toggle(label, key=rule_key)
+                flags[name] = col.toggle(label, key=rule_key, disabled=not flags[group])
+        if st.session_state.keep_count:
+            st.caption("Word count lock skips length-changing edits, including sentence joins and added transitions.")
+
+    with st.expander("Match a writing sample (Beta)"):
+        st.caption(
+            "Paste a few paragraphs you wrote. TurnitInk measures sentence length, variation and "
+            "contraction rate, then sets Writing style, Tone and Split from. It does not clone your voice or predict detector results."
+        )
+        st.text_area(
+            "Writing sample",
+            key="voice_sample",
+            height=130,
+            placeholder="Paste 2–4 paragraphs of your own writing.",
+        )
+        voice_left, voice_right = st.columns(2)
+        voice_left.button("Match sample voice", key="match_voice", on_click=_match_voice,
+                          width="stretch")
+        voice_right.button("Undo matched voice", key="undo_voice", on_click=_undo_voice_match,
+                           width="stretch", disabled="voice_match" not in st.session_state)
+        if st.session_state.get("voice_error"):
+            st.warning(st.session_state.voice_error)
+        if st.session_state.get("voice_match"):
+            st.success(st.session_state.voice_match.summary)
+            st.caption("Applied to Writing style, Tone and Split from. Choosing a different Starting profile clears this match.")
 
     flags["Keep word count"] = st.session_state.keep_count
-    protected = protected_raw.split(",") if protected_raw else []
+    protected = combine_protected_terms(protected_raw, uploaded_terms)
     style_key = style_preset.lower()
-    settings = (style_key, intensity, protected_raw, tuple(flags.items()))
+    settings = (style_key, intensity, protected_raw, tuple(uploaded_terms), tuple(flags.items()))
     tab_direct, tab_doc, tab_report = st.tabs(["Direct text", "Documents & ZIP", "Writing report"])
 
     with tab_direct:
@@ -309,9 +420,9 @@ def page_remover():
             draft_count(original, target)
             b1, b2 = st.columns(2)
             with b1:
-                run = st.button("Revise draft", type="primary", use_container_width=True)
+                run = st.button("Revise draft", type="primary", width="stretch")
             with b2:
-                st.button("Clear draft", use_container_width=True, on_click=_clear_all,
+                st.button("Clear draft", width="stretch", on_click=_clear_all,
                           disabled=not (original or st.session_state.humanized_result))
             if run:
                 if not original.strip():
@@ -335,7 +446,7 @@ def page_remover():
             if generated:
                 draft_count(result, target)
                 st.download_button("Download revised text", result, "turnitink-revision.txt",
-                                   mime="text/plain", use_container_width=True, disabled=not result.strip())
+                                   mime="text/plain", width="stretch", disabled=not result.strip())
                 if result != generated:
                     st.button("Undo manual edits", on_click=st.session_state.update,
                               args=({"revision_text": generated},))
@@ -410,13 +521,18 @@ def page_remover():
                      "Standard rewriting uses the writing style and intensity above.",
             ) == "Careful manuscript edit"
             if careful:
-                st.caption("Word files use a focused copyedit with checks for citations, figures and qualifiers. "
-                           "Bibliographies are left intact.")
+                st.caption("Word files use a focused copyedit with citation and figure checks. "
+                           "Choose Standard rewrite to apply your profile and advanced rules. "
+                           "Reference lists are left unchanged in both modes.")
+            else:
+                st.caption("Word files use your writing style, intensity and advanced rules. "
+                           "Reference lists are left unchanged.")
         upload_sig = (tuple(u.file_id for u in uploads), careful, settings)
         batch = st.session_state.get("doc_batch")
-        if batch and batch[0] != upload_sig:
+        if batch and (not uploads or batch[0] != upload_sig):
             del st.session_state.doc_batch
             batch = None
+        single = len(uploads) == 1
 
         if uploads:
             done = batch is not None and any(not r.untouched for r in batch[3])
@@ -434,8 +550,8 @@ def page_remover():
                 btn_label = f"Revise {len(uploads)} documents"
             with st.container(key="studio_document_actions"):
                 process_col, clear_col = st.columns([2, 1])
-                process = process_col.button(btn_label, type="primary", use_container_width=True)
-                clear = clear_col.button("Clear uploads", key="doc_clear", use_container_width=True)
+                process = process_col.button(btn_label, type="primary", width="stretch")
+                clear = clear_col.button("Clear uploads", key="doc_clear", width="stretch")
             if clear:
                 st.session_state.pop("doc_batch", None)
                 st.session_state.doc_upload_version = st.session_state.get("doc_upload_version", 0) + 1
@@ -487,6 +603,10 @@ def page_remover():
                  "Chunks reviewed": counts.chunks}
                 for result in results for label, counts in getattr(result, "coverage", {}).items()
             ]
+            problems = [r for r in results if r.error]
+            if problems:
+                st.error("Some files could not be processed and were preserved unchanged:\n"
+                         + "\n".join(f"- {r.name}: {r.error}" for r in problems))
             if direct and revised:
                 st.success("Document humanized successfully!")
             elif revised:
@@ -523,7 +643,7 @@ def page_remover():
                     "Word count": [f"{r.words:,}" if r.words else "—" for r in results],
                     "Status": ["Ready to download" if direct and r.status == "Ready in ZIP"
                                else r.status for r in results],
-                }, hide_index=True, use_container_width=True)
+                }, hide_index=True, width="stretch")
             if word_review:
                 with st.expander("Word document coverage", expanded=direct):
                     st.caption(
@@ -531,7 +651,7 @@ def page_remover():
                         "contain eligible prose; revised paragraphs received at least one edit. "
                         "Word’s page count can change when it lays out the revised text."
                     )
-                    st.dataframe(word_review, hide_index=True, use_container_width=True)
+                    st.dataframe(word_review, hide_index=True, width="stretch")
             previews = [r for r in results if r.preview_before]
             if previews:
                 with st.expander("Preview document changes"):
@@ -587,10 +707,13 @@ def page_code():
 
 
 def page_citation():
-    from citations import export_bibtex, export_json, make_reference
+    from citations import (
+        citation_marker, draft_sentences, export_bibtex, export_json,
+        insert_citation, make_reference,
+    )
 
     st.title("Citations")
-    st.caption("Build citations and exports from sources you’ve verified.")
+    st.caption("Build citations and exports from sources you’ve verified, then insert them into a draft.")
     references = st.session_state.setdefault("references", [])
     with st.form("add_reference"):
         authors = st.text_input("Authors", placeholder="Family, Given; Family, Given",
@@ -610,6 +733,7 @@ def page_citation():
     if references:
         if st.button("Remove last reference"):
             references.pop()
+            st.session_state.pop("cited_draft", None)
             st.rerun()
         st.dataframe([
             {"Title": ref.title, "Author–date": ref.citation, "Numbered": f"[{index}]",
@@ -620,58 +744,157 @@ def page_citation():
         bib.download_button("Download BibTeX", export_bibtex(references), "references.bib", mime="text/plain")
         structured.download_button("Download JSON", export_json(references), "references.json",
                                    mime="application/json")
+
+    st.divider()
+    st.subheader("Insert a citation into a draft")
+    st.caption("Insert a verified reference at the end of a chosen sentence. No placeholder references are generated.")
+    if not references:
+        st.info("Add a verified reference above to insert in-text citations.")
+    else:
+        styles = {"Author–date": "author-date", "Numbered": "numbered", "LaTeX": "latex"}
+        ref_index = st.selectbox(
+            "Reference to cite", range(len(references)),
+            format_func=lambda index: f"{references[index].citation} — {references[index].title}",
+        )
+        reference = references[ref_index]
+        style_label = st.radio("Citation style", list(styles), horizontal=True, key="citation_style")
+        style = styles[style_label]
+        marker = citation_marker(reference, style, number=ref_index + 1)
+        st.caption(f"Marker to insert: `{marker}`")
+        uploaded_draft = st.file_uploader(
+            "Load a text draft (optional)", type=["txt", "md", "markdown"],
+            key="citation_upload",
+            help="Upload a UTF-8 text file to fill the draft box below. You can edit it before inserting.",
+        )
+        if uploaded_draft is not None:
+            loaded_key = (uploaded_draft.file_id, uploaded_draft.name, len(uploaded_draft.getvalue()))
+            if st.session_state.get("citation_loaded_file") != loaded_key:
+                try:
+                    loaded_text = uploaded_draft.getvalue().decode("utf-8-sig")
+                except UnicodeDecodeError:
+                    st.warning("Upload a UTF-8 text file.")
+                else:
+                    st.session_state.citation_draft = loaded_text
+                    st.session_state.citation_loaded_file = loaded_key
+        draft = st.text_area(
+            "Draft to cite", key="citation_draft", height=180,
+            placeholder="Paste the paragraph or draft that should receive the citation.",
+        )
+        sentences = draft_sentences(draft)
+        if not sentences:
+            st.caption("Paste a draft to choose a sentence.")
+        else:
+            sentence_index = st.selectbox(
+                "Insert at the end of", range(len(sentences)),
+                format_func=lambda index: (
+                    f"{index + 1}. {sentences[index][:100]}"
+                    f"{'…' if len(sentences[index]) > 100 else ''}"
+                ),
+            )
+            if st.button("Insert citation", type="primary"):
+                try:
+                    cited, used_marker, inserted = insert_citation(
+                        draft, reference, style, sentence_index, number=ref_index + 1,
+                    )
+                except ValueError as error:
+                    st.warning(str(error))
+                else:
+                    st.session_state.cited_draft = (
+                        (draft, used_marker, style, sentence_index), cited, used_marker, inserted,
+                    )
+            saved = st.session_state.get("cited_draft")
+            signature = (draft, marker, style, sentence_index)
+            if saved and saved[0] == signature:
+                _, cited, used_marker, inserted = saved
+                if inserted:
+                    st.success(f"Inserted {used_marker} at the end of sentence {sentence_index + 1}.")
+                    st.text_area("Draft with citation", cited, height=180, disabled=True)
+                    st.download_button("Download cited draft (.txt)", cited, "cited_draft.txt",
+                                       mime="text/plain", type="primary")
+                else:
+                    st.info(f"{used_marker} already appears in that sentence. The draft was not changed.")
     footer()
+
+
+def _clear_similarity():
+    for key in ("similarity_a", "similarity_b", "comparison"):
+        st.session_state.pop(key, None)
 
 
 def page_similarity():
+    import similarity
+
     st.title("Compare documents")
-    st.caption("Compare shared vocabulary, word frequencies, and exact phrases.")
+    st.caption(
+        "Measure shared wording, 5-gram overlap, Winnowing fingerprints, TF-IDF weighting, "
+        "LCS sequence overlap and matching passages. These are pairwise text metrics, not an originality verdict."
+    )
     a_col, b_col = st.columns(2)
     with a_col:
-        a = st.text_area("Document A", height=150)
+        a = st.text_area("Document A", height=180, key="similarity_a",
+                         placeholder="Paste the first document or passage.")
     with b_col:
-        b = st.text_area("Document B", height=150)
-    if st.button("Compare passages", type="primary"):
-        st.session_state.comparison = ((a, b), _compare_passages(a, b))
+        b = st.text_area("Document B", height=180, key="similarity_b",
+                         placeholder="Paste the second document or passage.")
+    compare_col, clear_col, _ = st.columns([1, 1, 2])
+    compare = compare_col.button("Compare passages", type="primary", width="stretch")
+    clear_col.button("Clear comparison", width="stretch", on_click=_clear_similarity,
+                     disabled=not (a or b or "comparison" in st.session_state))
+    if compare:
+        t0 = time.perf_counter()
+        result = similarity.compare_documents(a, b)
+        elapsed = time.perf_counter() - t0
+        st.session_state.comparison = ((a, b), result, elapsed)
     saved = st.session_state.get("comparison")
     if saved and saved[0] == (a, b):
-        comparison = saved[1]
+        comparison, elapsed = saved[1], saved[2]
         if comparison is None:
-            st.warning("Enter passages that contain words.")
+            st.warning("Enter passages that contain words in both fields.")
         else:
-            vocabulary, frequency, phrase_overlap, matches = comparison
             first, second, third = st.columns(3)
-            first.metric("Shared vocabulary", f"{vocabulary:.1%}",
-                         help="Shared unique words divided by all unique words in both passages.")
-            second.metric("Word-frequency similarity", f"{frequency:.1%}",
+            first.metric("Shared vocabulary", f"{comparison.vocabulary:.1%}",
+                         help="Shared unique words divided by all unique words in both documents.")
+            second.metric("Word-frequency cosine", f"{comparison.frequency:.1%}",
                           help="Cosine similarity of the word counts.")
-            third.metric("Shared 5-word phrases", "—" if phrase_overlap is None else f"{phrase_overlap:.1%}",
-                         help="Overlap of distinct 5-word sequences. Requires five words in each passage.")
-            if matches:
-                with st.expander("View matching phrases"):
-                    st.code("\n".join(matches), language=None)
+            third.metric("TF-IDF cosine", f"{comparison.tfidf:.1%}",
+                         help="Cosine similarity of TF-IDF weighted word vectors across the two documents.")
+            fourth, fifth, sixth = st.columns(3)
+            fourth.metric(
+                "5-gram overlap",
+                "—" if comparison.five_gram is None else f"{comparison.five_gram:.1%}",
+                help="Jaccard overlap of distinct five-word sequences. Requires at least five words in each document.",
+            )
+            fifth.metric(
+                "Winnowing fingerprints",
+                "—" if comparison.winnowing is None else f"{comparison.winnowing:.1%}",
+                help="Jaccard overlap of Winnowing fingerprints (minimum hashes of sliding 5-word shingles).",
+            )
+            sixth.metric("LCS match", f"{comparison.lcs:.1%}",
+                         help="Longest common subsequence of words divided by the longer document length.")
+            st.info(
+                f"**{comparison.band}** · {comparison.words_a:,} words in Document A · "
+                f"{comparison.words_b:,} words in Document B · {elapsed:.2f}s"
+            )
+            st.caption("The band summarizes the 5-gram, Winnowing, TF-IDF and LCS measures. "
+                       "It is not a plagiarism, authorship or AI-detection verdict.")
+            if comparison.matches:
+                st.markdown("#### Matching passages")
+                st.dataframe([
+                    {"#": index, "Words": match.words,
+                     "Coverage of shorter document": f"{match.coverage:.1f}%",
+                     "Document A": match.text_a, "Document B": match.text_b}
+                    for index, match in enumerate(comparison.matches, 1)
+                ], hide_index=True, width="stretch")
+            if comparison.phrases:
+                with st.expander("View matching 5-word phrases"):
+                    st.code("\n".join(comparison.phrases), language=None)
+            st.download_button(
+                "Download comparison report",
+                similarity.report_text(a, b, comparison, elapsed),
+                "similarity-report.txt",
+                mime="text/plain",
+            )
     footer()
-
-
-def _compare_passages(a, b):
-    words = [
-        re.findall(r"[^\W_]+(?:'[^\W_]+)*", unicodedata.normalize("NFKC", text).casefold().replace("’", "'"))
-        for text in (a, b)
-    ]
-    left, right = map(Counter, words)
-    if not left or not right:
-        return None
-    shared = left.keys() & right.keys()
-    vocabulary = len(shared) / len(left.keys() | right.keys())
-    magnitude = math.sqrt(sum(n * n for n in left.values()) * sum(n * n for n in right.values()))
-    frequency = sum(left[word] * right[word] for word in shared) / magnitude
-    a_phrases, b_phrases = [
-        {" ".join(tokens[index:index + 5]) for index in range(len(tokens) - 4)}
-        for tokens in words
-    ]
-    matching = a_phrases & b_phrases
-    overlap = len(matching) / len(a_phrases | b_phrases) if a_phrases and b_phrases else None
-    return vocabulary, frequency, overlap, sorted(matching)[:20]
 
 
 # ----------------------------------------------------------------------------

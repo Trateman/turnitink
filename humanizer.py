@@ -181,7 +181,7 @@ def _starts_proper(sent: str) -> bool:
     if not first:
         return False
     word = first[0].strip(",;")
-    if len(word) > 1 and word.isupper():   # acronyms: NASA, UN, FBI
+    if word == "I" or any(c.isupper() for c in word[1:]) or word.startswith(("I'", "I’")):
         return True
     try:
         return pos_tag([word])[0][1] in ("NNP", "NNPS")
@@ -363,7 +363,7 @@ def _polish(text: str) -> str:
         lambda m: _fix_article(m.group(1), m.group(2)) + " " + m.group(2),
         text,
     )
-    text = re.sub(r"\b(\w+)\s+\1\b", r"\1", text, flags=re.IGNORECASE)
+    text = _REPEATED_ARTICLE.sub(r"\1", text)
     text = re.sub(
         r",\s+(and|but|so)\s+(also|plus|however|moreover|furthermore|still|notably),",
         r", \1", text, flags=re.IGNORECASE,
@@ -384,7 +384,7 @@ def _polish(text: str) -> str:
     text = re.sub(r"(^|[.!?]\s+)([a-z])", _cap, text)
     text = re.sub(r"^\s*[,;]\s*", "", text)
     text = text.strip()
-    if text and text[-1] not in ".!?\"')":
+    if text and text[-1] not in ".!?\"')”’":
         text += "."
     return text
 
@@ -397,7 +397,7 @@ def _sentences(text: str) -> list[str]:
 
 
 # Abbreviations whose periods must not split sentences.
-_ABBREVS = ["et al", "e.g", "i.e", "vs", "Dr", "Mr", "Mrs", "Ms", "Prof",
+_ABBREVS = ["et al", "e.g", "i.e", "a.m", "p.m", "A.M", "P.M", "vs", "Dr", "Mr", "Mrs", "Ms", "Prof",
             "Fig", "Eq", "cf", "approx", "St", "Jr", "Sr", "Inc", "Ltd",
             "No", "Vol", "pp", "ed"]
 _ONEDOT = "․"  # U+2024 one dot leader
@@ -433,19 +433,23 @@ def signals(text: str) -> dict:
 # Passes
 # ---------------------------------------------------------------------------
 
-def _ai_phrase_cleanup(text: str, changes: list) -> str:
-    """Always thorough — cliché removal is cleanup, not disguise."""
-    for phrase in sorted(AI_PHRASES, key=len, reverse=True):
-        pat = re.compile(rf"(?<![A-Za-z]){re.escape(phrase)}(?![A-Za-z])", re.IGNORECASE)
-        if pat.search(text):
-            text = pat.sub(lambda m: _preserve_case(m.group(0), AI_PHRASES[phrase]), text)
-            changes.append(f"phrase: '{phrase}' -> '{AI_PHRASES[phrase]}'")
-    for word in sorted(AI_WORDS, key=len, reverse=True):
-        pat = re.compile(rf"\b{re.escape(word)}\b", re.IGNORECASE)
-        if pat.search(text):
-            text = pat.sub(lambda m: _preserve_case(m.group(0), AI_WORDS[word]), text)
-            changes.append(f"cliche: '{word}' -> '{AI_WORDS[word]}'")
-    return text
+def _wording_pattern(table):
+    return re.compile(r"(?<!\w)(?:" + "|".join(map(re.escape, sorted(table, key=len, reverse=True))) + r")(?!\w)", re.I)
+
+
+def _replace_wording(text, table, pattern, rng, probability, changes, locked):
+    def replace(match):
+        original = match[0]
+        replacement = _preserve_case(original, table.get(original.lower(), original))
+        if replacement == original:
+            return original
+        if locked and len(original.split()) != len(replacement.split()):
+            return original
+        if rng.random() >= probability:
+            return original
+        changes.append(f"wording: '{original}' -> '{replacement}'")
+        return replacement
+    return pattern.sub(replace, text)
 
 
 def _contractions(text: str, style: str, rng: random.Random, p: float, changes: list) -> str:
@@ -488,7 +492,7 @@ def _synonyms(text: str, style: str, rng: random.Random, p: float,
     out = []
     cursor = 0
     swapped = 0
-    cap = max(14, int(len(tagged) * 0.15))   # scale coverage with text length
+    cap = max(1, round(len(tagged) * (0.05 + 0.25 * p)))
     for (tok, penn), (start, end) in tagged:
         lower = tok.lower()
         upos = _PENN_TO_UPOS.get(penn)
@@ -496,13 +500,14 @@ def _synonyms(text: str, style: str, rng: random.Random, p: float,
             tok.isalpha() and upos and penn not in {"NNP", "NNPS"} and len(lower) >= 3
             and lower not in STOPWORDS and lower not in protected
             and lower not in AI_WORDS and swapped < cap
-            and rng.random() < p * 0.75
+            and not any(c.isupper() for c in tok[1:])
+            and rng.random() < p
         ):
             lemma = (getLemma(lower, upos) or (lower,))[0]
             repl_base = table.get((lemma, upos)) or table.get((lower, upos))
             if repl_base:
                 inflected = (getInflection(repl_base, tag=penn) or (tok,))[0]
-                if inflected.lower() != lower:
+                if inflected.lower() != lower and inflected.isalpha():
                     replacement = _preserve_case(tok, inflected)
                     out.extend((text[cursor:start], replacement))
                     cursor = end
@@ -586,7 +591,7 @@ def _inject_end_marker(sent: str, style: str, rng: random.Random, p: float, chan
 
 
 def _fuse_split(sents: list[str], fuse: bool, split: bool, rng: random.Random,
-                p: float, changes: list) -> list[str]:
+                p: float, changes: list, split_at=32) -> list[str]:
     out: list[str] = []
     i = 0
     while i < len(sents):
@@ -594,6 +599,8 @@ def _fuse_split(sents: list[str], fuse: bool, split: bool, rng: random.Random,
         if (
             fuse and i + 1 < len(sents)
             and len(s.split()) < 11 and len(sents[i + 1].split()) < 11
+            and s.endswith(".") and sents[i + 1].endswith(".")
+            and re.match(r"^(?:The|This|These|They|We|It|You|He|She|That|Those)\s", sents[i + 1])
             and not _starts_proper(sents[i + 1])
             and rng.random() < p * 0.5
         ):
@@ -605,7 +612,7 @@ def _fuse_split(sents: list[str], fuse: bool, split: bool, rng: random.Random,
             i += 2
             continue
         # semicolon split: "a; b" -> "a. B" is another burstiness win
-        if split and ";" in s and len(s.split()) > 14 and rng.random() < p * 0.5:
+        if split and ";" in s and len(s.split()) >= split_at and rng.random() < p:
             head, tail = s.split(";", 1)
             if len(head.split()) >= 4 and len(tail.split()) >= 4:
                 out.append(head.strip() + ".")
@@ -614,13 +621,13 @@ def _fuse_split(sents: list[str], fuse: bool, split: bool, rng: random.Random,
                 changes.append("split: semicolon clause -> new sentence")
                 i += 1
                 continue
-        if split and len(s.split()) > 32 and rng.random() < p * 0.6:
-            m = re.search(r",\s+(which|and|but|because|while|so)\s+", s)
+        if split and len(s.split()) >= split_at and rng.random() < p:
+            m = re.search(r",\s+(and|but|so)\s+(?=(?:it|we|they|he|she|you|the|this|these|those)\s)", s)
             if m and m.start() > 30:
                 a = s[: m.start()].strip() + "."
                 b = s[m.end():].strip()
-                if m.group(1).lower() in ("which", "while", "because"):
-                    b = ("This " if m.group(1).lower() == "which" else m.group(1).capitalize() + " ") + b
+                if m.group(1) != "and":
+                    b = m.group(1).capitalize() + " " + b
                 out.extend([a, b[0].upper() + b[1:]])
                 changes.append("split: broke up a long sentence")
                 i += 1
@@ -648,32 +655,36 @@ def _inject_transition(sent: str, style: str, rng: random.Random, p: float, chan
     return f"{t} {sent[0].lower() + sent[1:]}"
 
 
-def _vary_openers(sents: list[str], rng: random.Random, p: float, changes: list) -> list[str]:
-    if len(sents) < 3:
-        return sents
-    openers = [s.split()[0].lower().strip(",") for s in sents if s.split()]
-    if not openers:
-        return sents
-    top, count = max(((w, openers.count(w)) for w in set(openers)), key=lambda x: x[1])
-    if count < 3 or top in {"i", "we"}:   # pronoun repetition is natural
-        return sents
-    varied = 0
-    out = []
-    for s in sents:
-        if (
-            varied < 2 and s.split() and s.split()[0].lower().strip(",") == top
-            and "," in s and rng.random() < p
-        ):
-            head, rest = s.split(",", 1)
-            if 2 <= len(head.split()) <= 7 and not any(w[:1].isupper() for w in head.split()[1:]):
-                new = rest.strip()
-                new = new[0].upper() + new[1:] + ", " + head.strip().lower()
-                out.append(new)
-                varied += 1
-                changes.append("opener variation: moved a clause forward")
-                continue
-        out.append(s)
-    return out
+_INTRO = re.compile(
+    r"((?:To|In order to|If|When|Because|After|Before) [^,;:!?]{3,90}), "
+    r"((?:the|a|an|we|they|you|it|this|these|he|she) [^,;:!?]+)\."
+)
+_PASSIVE = re.compile(
+    r"((?:The|A|An) [a-z]+(?: [a-z]+){0,3}) (?:was|were) "
+    r"(reviewed|approved|tested|measured|collected|created|published|completed|"
+    r"recorded|designed|developed|analyzed|analysed|conducted|prepared|introduced|"
+    r"evaluated|examined|revised|edited|verified|confirmed|observed|identified|"
+    r"implemented|documented|selected|checked|discussed|considered|assessed|"
+    r"produced|submitted|delivered|removed) "
+    r"by (the [a-z]+(?: [a-z]+){0,2}|us|them|him|her|me)\."
+)
+
+
+def _restructure(sentence, flags, rng, p, changes):
+    """Only move complete, simple clauses; keep tense and agent explicit."""
+    passive = _PASSIVE.fullmatch(sentence)
+    if passive and not flags.get("Keep word count") and flags.get("Active voice", True) and rng.random() < p:
+        obj, verb, agent = passive.groups()
+        subject = {"us": "We", "them": "They", "him": "He", "her": "She", "me": "I"}.get(agent, agent.capitalize())
+        changes.append("voice: moved the named agent before the verb")
+        return f"{subject} {verb} {obj.lower()}."
+    intro = _INTRO.fullmatch(sentence)
+    if intro and flags.get("Clause & Word Reorder", True) and rng.random() < p:
+        head, main = intro.groups()
+        if not re.search(r"\b(?:not|never|only|and|or|but|then)\b|n['’]t\b", main):
+            changes.append("structure: moved introductory clause to the end")
+            return main[0].upper() + main[1:] + " " + head[0].lower() + head[1:] + "."
+    return sentence
 
 
 # ---------------------------------------------------------------------------
@@ -692,7 +703,7 @@ def humanize(
     if intensity <= 0 or not text.strip():
         rep.after = rep.before.copy()
         return text, rep
-    rng = random.Random()
+    rng = random.Random(flags.get("Seed"))
     p = min(1.0, intensity / 100.0)
     protected_set = {t.strip().lower() for t in (protected or []) if t.strip()}
     anchors = _manuscript_anchor_pattern(protected)
@@ -705,8 +716,13 @@ def humanize(
         edits = []
         revised = _rewrite_line(body, flags, style, rng, p, protected_set, edits)
         if anchors.findall(body) != anchors.findall(revised):
-            revised, checked = copyedit_manuscript(body, protected, rewrite=flags.get("Phrase Rewriting", True))
-            edits = checked.changes
+            if flags.get("Wording", 100) and any(flags.get(name, True) for name in (
+                "Direct verbs", "Tighten wording", "Phrase Rewriting", "Synonym Swapping",
+            )):
+                revised, checked = copyedit_manuscript(body, protected)
+                edits = checked.changes
+            else:
+                revised = body
         if not revised or (flags.get("Keep word count") and len(body.split()) != len(revised.split())):
             revised = body
         if revised != body:
@@ -718,34 +734,48 @@ def humanize(
 
 
 def _rewrite_line(text, flags, style, rng, p, protected_set, changes):
-    work = re.sub(r"\s+", " ", text)
+    def strength(key):
+        return p * max(0, min(100, flags.get(key, 100))) / 100
 
-    if flags.get("Phrase Rewriting", True):
-        work = _ai_phrase_cleanup(work, changes)
-    if flags.get("Contractions Swapping", True):
-        work = _contractions(work, style, rng, p, changes)
-    if flags.get("Synonym Swapping", True):
-        work = _synonyms(work, style, rng, p, protected_set, changes)
-    if flags.get("Determiner Swapping", True):
-        work = _determiners(work, rng, p, changes)
-    if flags.get("N-Gram Chain Breaking", True):
-        work = _strip_dashes(work, rng, p, changes)
-    if flags.get("Relative-Clause Trim", True):
-        work = _trim_relatives(work, rng, p, changes)
+    wording = strength("Wording")
+    syntax = strength("Structure")
+    tone = strength("Tone")
+    locked = flags.get("Keep word count", False)
+    work = text
+    if wording and flags.get("Direct verbs", True):
+        work = _replace_wording(work, _VERBS, _VERB_PATTERN, rng, wording, changes, locked)
+    if wording and flags.get("Tighten wording", True):
+        work = _replace_wording(work, _WORDY, _WORDY_PATTERN, rng, min(1, wording / .75), changes, locked)
+    if wording and flags.get("Phrase Rewriting", True):
+        work = _replace_wording(work, _PLAIN, _PLAIN_PATTERN, rng, min(1, wording / .75), changes, locked)
+    if wording and flags.get("Synonym Swapping", True):
+        alignment = max(0.0, min(100.0, flags.get("Synonym alignment", 100))) / 100
+        if alignment:
+            # Avoid immediately undoing a simplification such as "utilize" -> "use".
+            excluded = protected_set | _PLAIN_TARGETS if changes else protected_set
+            work = _synonyms(work, style, rng, wording * alignment, excluded, changes)
+    if tone and not locked and flags.get("Contractions Swapping", True):
+        work = _contractions(work, style, rng, tone, changes)
+    if tone and flags.get("Determiner Swapping", True):
+        work = _determiners(work, rng, tone, changes)
+    if tone and flags.get("N-Gram Chain Breaking", True) and rng.random() < tone:
+        work = _strip_dashes(work, rng, tone, changes)
+    if syntax and not locked and flags.get("Relative-Clause Trim", True):
+        work = _trim_relatives(work, rng, syntax, changes)
 
-    sents = _sentences(_mask_abbrevs(work))
+    sents = [_restructure(s, flags, rng, syntax, changes) for s in _sentences(_mask_abbrevs(work))]
     sents = _fuse_split(
         sents,
-        fuse=flags.get("Sentence Fusion", True),
-        split=flags.get("Clause & Word Reorder", True),
-        rng=rng, p=p, changes=changes,
+        fuse=not locked and flags.get("Sentence Fusion", True),
+        split=flags.get("Split sentences", flags.get("Clause & Word Reorder", True)),
+        rng=rng, p=syntax, changes=changes, split_at=flags.get("Split at", 26),
     )
-    if flags.get("Transition Injection", True):
-        sents = [_inject_transition(s, style, rng, p, changes) for s in sents]
-    if flags.get("Discourse Rotation", True):
-        sents = [_inject_end_marker(s, style, rng, p, changes) for s in sents]
-    if flags.get("Clause & Word Reorder", True):
-        sents = _vary_openers(sents, rng, p, changes)
+    if not locked and flags.get("Transition Injection", False):
+        sents = [_inject_transition(s, style, rng, tone, changes) for s in sents]
+    if not locked and flags.get("Discourse Rotation", False):
+        sents = [_inject_end_marker(s, style, rng, tone, changes) for s in sents]
+    if not changes:
+        return text
     return _unmask_abbrevs(_polish(" ".join(sents)))
 
 
@@ -780,6 +810,31 @@ _MANUSCRIPT_EDITS = {
     "with regard to": "regarding",
     "with respect to": "regarding",
 }
+_PLAIN = {**AI_WORDS, **AI_PHRASES}
+_PLAIN_PATTERN = _wording_pattern(_PLAIN)
+# Wordy phrases that are not already covered by the plainer AI cliché table.
+_WORDY = {key: value for key, value in _MANUSCRIPT_EDITS.items() if key not in _PLAIN}
+_WORDY_PATTERN = _wording_pattern(_WORDY)
+_VERBS = {
+    "conduct an analysis of": "analyze", "conducted an analysis of": "analyzed",
+    "perform an evaluation of": "evaluate", "performed an evaluation of": "evaluated",
+    "conduct a review of": "review", "conducted a review of": "reviewed",
+    "perform a review of": "review", "performed a review of": "reviewed",
+    "conduct an assessment of": "assess", "conducted an assessment of": "assessed",
+    "make a decision": "decide", "made a decision": "decided",
+    "make a decision about": "decide on", "made a decision about": "decided on",
+    "reach a conclusion": "conclude", "reached a conclusion": "concluded",
+    "reach a conclusion about": "decide on", "reached a conclusion about": "decided on",
+    "provide an explanation of": "explain", "provided an explanation of": "explained",
+    "give an overview of": "outline", "gave an overview of": "outlined",
+    "carry out an investigation of": "investigate", "carried out an investigation of": "investigated",
+    "make a comparison between": "compare", "made a comparison between": "compared",
+    "provide a description of": "describe", "provided a description of": "described",
+    "give consideration to": "consider", "gave consideration to": "considered",
+    "provide support for": "support", "provided support for": "supported",
+}
+_VERB_PATTERN = _wording_pattern(_VERBS)
+_PLAIN_TARGETS = frozenset((*_PLAIN.values(), *_WORDY.values(), *_VERBS.values()))
 _MANUSCRIPT_WORDING = re.compile(
     r"\b(?:" + "|".join(map(re.escape, _MANUSCRIPT_EDITS)) + r")\b", re.IGNORECASE,
 )

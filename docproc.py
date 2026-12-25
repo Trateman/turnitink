@@ -7,7 +7,8 @@ In-place humanization with structure preservation:
   environments preserved.
 - Spreadsheets (.csv/.tsv/.tab/.psv, .xlsx/.xlsm/.xltm/.xltx) — cell-by-cell;
   formulas (=...) and numbers untouched, structure preserved.
-- Word (.docx) — document text parts inspected and revised in place.
+- Word (.docx) — document text parts inspected and revised in place; reference
+  lists are preserved in both careful and standard modes.
 - Code (py/js/ts/java/c/cpp/go/rs/...) — only comments humanized; code untouched.
 - ZIP — supported entries humanized in place; images, binaries and unknown
   types copied byte-for-byte, untouched.
@@ -62,6 +63,7 @@ class FileResult:
     untouched: bool = False
     output_name: str = ""
     coverage: dict[str, WordCoverage] = field(default_factory=dict)
+    error: str = ""
 
 
 def detect_format(name: str, blob: bytes) -> str:
@@ -382,14 +384,16 @@ def _do_docx(name, blob, humanize, sink, progress=None, coverage=None, protect_b
                 group_texts = ["".join(node.text for node in nodes) for nodes in groups]
                 words += sum(len(text.split()) for text in group_texts)
                 if protect_bibliography:
-                    title = " ".join(group_texts).strip().lower()
+                    title = re.sub(r"\s+", " ", " ".join(group_texts)).strip().lower()
                     style_node = paragraph.find(f"{_WML}pPr/{_WML}pStyle")
                     style = style_node.get(_WML + "val", "").lower() if style_node is not None else ""
-                    if _BIBLIOGRAPHY_HEADING.fullmatch(title):
+                    bibliography_style = style.startswith(("bibliography", "references"))
+                    if _BIBLIOGRAPHY_HEADING.fullmatch(title) or bibliography_style:
                         in_bibliography = True
-                    elif style.startswith("heading") or re.match(r"appendix(?:\s+[a-z\d])?(?:[:.\s]|$)", title):
+                    elif (style.startswith(("heading", "title")) or
+                          re.match(r"appendix(?:\s+[a-z\d])?(?:[:.\s]|$)", title)):
                         in_bibliography = False
-                    if in_bibliography or style.startswith("bibliography"):
+                    if in_bibliography:
                         continue
                 editable = []
                 for nodes, text in zip(groups, group_texts):
@@ -628,14 +632,16 @@ def process_files(uploads, humanize, progress=None, *, word_copyedit=None):
 
                 new_bytes, words, pb, pa = fn(
                     name, blob, word_copyedit or humanize, file_reports, word_progress, coverage,
-                    protect_bibliography=word_copyedit is not None,
+                    protect_bibliography=True,
                 )
             else:
                 new_bytes, words, pb, pa = fn(name, blob, humanize, file_reports)
         except Exception as exc:                        # never lose a file
+            message = str(exc) or exc.__class__.__name__
             store(arc, blob)
-            results.append(FileResult(label, b"", status=f"Preserved (error: {exc})",
-                                      untouched=True))
+            status = f"Not processed · {message} (file preserved)"
+            results.append(FileResult(label, b"", status=status, untouched=True,
+                                      coverage=coverage, error=message))
             return
         if coverage and not any(part.reviewed for part in coverage.values()):
             store(arc, blob)
@@ -665,7 +671,10 @@ def process_files(uploads, humanize, progress=None, *, word_copyedit=None):
                 members = _archive_entries(blob)
             except (ValueError, RuntimeError, OSError, EOFError, zlib.error, zipfile.BadZipFile) as exc:
                 store(fname, blob)
-                results.append(FileResult(fname, b"", status=f"Archive preserved ({exc})", untouched=True))
+                results.append(FileResult(
+                    fname, b"", status=f"Archive preserved ({exc})", untouched=True,
+                    error=str(exc) or exc.__class__.__name__,
+                ))
                 continue
             prefix = fname
             suffix = 2
