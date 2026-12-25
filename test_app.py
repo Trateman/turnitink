@@ -116,9 +116,9 @@ class StudioButtonTests(unittest.TestCase):
             "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
         ).run()
         self.assertTrue(any("1 file selected" in item.value for item in at.caption))
-        next(item for item in at.radio if item.label == "Word editing mode").set_value(
-            "Standard rewrite"
-        ).run()
+        mode = next(item for item in at.radio if item.label == "Word editing mode")
+        self.assertEqual(mode.value, "Standard rewrite")
+        mode.set_value("Standard rewrite").run()
         button(at, "Revise document").click().run()
         self.assertFalse(at.exception)
         self.assertTrue(any("Document humanized successfully" in item.value for item in at.success))
@@ -238,6 +238,54 @@ class StudioButtonTests(unittest.TestCase):
         self.assertEqual(at.title[0].value, "About TurnitInk")
         button(at, "Open the writing studio").click().run()
         self.assertEqual(at.session_state["page"], "remover")
+
+    def test_word_defaults_to_rewrite_and_careful_warns_when_light(self):
+        at = AppTest.from_file("app.py", default_timeout=90).run()
+        self.assertFalse(at.exception)
+        next(item for item in at.toggle if item.label == "Repeatable edits").set_value(True).run()
+        document = Document()
+        document.add_paragraph(
+            "The library trial reduced waiting times for students. The team reviewed the report."
+        )
+        source = io.BytesIO()
+        document.save(source)
+        uploader = next(item for item in at.get("file_uploader")
+                        if item.label == "Choose documents or ZIP archives")
+        uploader.upload(
+            "trial.docx", source.getvalue(),
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        ).run()
+
+        mode = next(item for item in at.radio if item.label == "Word editing mode")
+        self.assertEqual(mode.value, "Standard rewrite")
+        self.assertTrue(any("Standard rewrite applies your writing style" in item.value
+                            for item in at.caption))
+
+        # The light pass leaves this draft unchanged and says so clearly.
+        mode.set_value("Careful copyedit").run()
+        self.assertTrue(any("light proofing pass" in item.value for item in at.caption))
+        button(at, "Revise document").click().run()
+        self.assertFalse(at.exception)
+        self.assertTrue(any("No edits were applied" in item.value for item in at.info))
+        self.assertTrue(any("Careful copyedit is a light proofing pass and changed very little"
+                            in item.value for item in at.warning))
+
+        # Switching to the default mode reprocesses the same upload with the full engine.
+        next(item for item in at.radio
+             if item.label == "Word editing mode").set_value("Standard rewrite").run()
+        self.assertTrue(any("Standard rewrite applies your writing style" in item.value
+                            for item in at.caption))
+        button(at, "Revise document").click().run()
+        self.assertFalse(at.exception)
+        self.assertTrue(any("Document humanized successfully!" in item.value for item in at.success))
+        batch = at.session_state["doc_batch"]
+        with zipfile.ZipFile(io.BytesIO(batch[2])) as archive:
+            revised = Document(io.BytesIO(archive.read(batch[3][0].output_name)))
+        self.assertEqual(
+            revised.paragraphs[0].text,
+            "The library trial lowered waiting times for students. The team reviewed the report.",
+        )
+        download(at, "Download Humanized Word Document (.docx)")
 
 
 if __name__ == "__main__":

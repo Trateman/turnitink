@@ -54,9 +54,10 @@ sets Writing style, Tone strength and Split from to echo those surface traits.
 **Undo matched voice** restores the previous settings. The match does not
 clone an author's voice or predict detector results.
 
-These controls apply to direct text and standard document processing. For
-Word files choose **Standard rewrite** to use them. Careful manuscript mode
-uses its own rules and respects zero intensity, count lock and protected terms.
+These controls apply to direct text and standard document processing, which is
+the default for Word files. **Careful copyedit** is an optional light proofing
+pass that fixes only a short list of wordy phrases and respects zero intensity,
+count lock and protected terms.
 
 The engine proposes wording and sentence edits in several passes. It keeps the
 source punctuation and spacing when making token-level substitutions. If a
@@ -79,12 +80,14 @@ phrases within sentences, and lists sentences longer than 30 words.
 
 ## Editing documents
 
-- **Word:** Careful manuscript editing is the default. It checks eligible prose
-  in the body, including nested tables, as well as headers, footers, and notes.
-  It reports how many paragraphs and chunks were inspected and revised.
-  Word controls automatic pagination, so the report does not estimate page
-  counts. **Standard rewrite** applies the writing style, intensity and
-  advanced rules. Reference lists (References, Bibliography, Works Cited,
+- **Word:** **Standard rewrite** is the default, applying the writing style,
+  intensity and advanced rules. It checks eligible prose in the body, including
+  nested tables, as well as headers, footers, and notes, and reports how many
+  paragraphs and chunks were inspected and revised. Word controls automatic
+  pagination, so the report does not estimate page counts. **Careful copyedit**
+  is a light proofing pass that fixes only a short list of wordy phrases; if it
+  changes under 5% of reviewed paragraphs the app says so and points back to
+  Standard rewrite. Reference lists (References, Bibliography, Works Cited,
   Literature Cited, or bibliography/reference paragraph styles) are left
   unchanged in both modes.
 - **Markdown and LaTeX:** TurnitInk conservatively edits prose, preserving

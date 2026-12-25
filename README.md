@@ -21,9 +21,10 @@ Open <http://localhost:8501>.
   editable revisions, highlighted changes, and a plain-text download.
 - **Writing report:** Review repeated phrases, sentence openings and long
   sentences in either draft. Download the findings as text.
-- **Word:** Careful manuscript mode, standard rewriting, formatting-aware
-  edits, reference protection in both modes, and a coverage report for the
-  body, tables, headers, footers, and notes. Corrupt files are named.
+- **Word:** Standard rewrite by default (full humanisation) plus an optional
+  Careful copyedit light proofing pass, formatting-aware edits, reference
+  protection in both modes, and a coverage report for the body, tables,
+  headers, footers, and notes. Corrupt files are named.
 - **Document and ZIP uploads:** Text, Markdown, LaTeX, spreadsheets, and
   supported source files. Single documents keep their original extension.
   Results for ZIPs keep member names and folder structure.

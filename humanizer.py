@@ -116,10 +116,10 @@ AI_WORDS = {
     "assist": "help", "assists": "helps", "assistance": "help",
     "require": "need", "requires": "needs",
     "regarding": "about", "concerning": "about",
-    "landscape": "field", "realm": "area",
+    "realm": "area",
     "foster": "build", "fosters": "builds", "garner": "earn", "garnered": "earned",
     "enhance": "improve", "enhances": "improves", "enhanced": "improved",
-    "intricacies": "details", "landscapes": "fields", "tapestry": "mix",
+    "intricacies": "details", "tapestry": "mix",
     "beacon": "sign", "groundbreaking": "new", "revolutionize": "transform",
     "revolutionizes": "transforms", "transformative": "sweeping",
     "innovative": "new", "vibrant": "lively", "vast": "huge",
@@ -202,52 +202,29 @@ ACADEMIC_TRANSITIONS = ["Notably,", "Interestingly,"]
 # ACADEMIC_ONLY / CASUAL_ONLY gate register-specific pairs.
 # ---------------------------------------------------------------------------
 CURATED: dict[tuple[str, str], str] = {
-    # verbs
-    ("show", "VERB"): "reveal",
+    # Verbs that keep their grammar and meaning across contexts. Causative and
+    # phrasal verbs ("make", "let", "get", "keep", "think about", "show someone
+    # how", "lead to") are deliberately absent: a bare synonym swap breaks them.
     ("find", "VERB"): "discover",
-    ("get", "VERB"): "receive",
-    ("make", "VERB"): "create",
-    ("keep", "VERB"): "hold",
     ("give", "VERB"): "offer",
-    ("let", "VERB"): "allow",
     ("say", "VERB"): "mention",
-    ("think", "VERB"): "believe",
     ("seem", "VERB"): "appear",
     ("start", "VERB"): "begin",
     ("begin", "VERB"): "start",
-    ("change", "VERB"): "shift",
-    ("move", "VERB"): "shift",
     ("reduce", "VERB"): "lower",
-    ("cut", "VERB"): "lower",
-    ("increase", "VERB"): "raise",
-    ("support", "VERB"): "back",
-    ("include", "VERB"): "cover",
-    ("allow", "VERB"): "let",
     ("affect", "VERB"): "influence",
-    ("create", "VERB"): "produce",
     ("provide", "VERB"): "offer",
     ("build", "VERB"): "create",
-    ("lead", "VERB"): "guide",
     ("handle", "VERB"): "manage",
-    ("gain", "VERB"): "earn",
-    ("earn", "VERB"): "gain",
     ("achieve", "VERB"): "reach",
     ("highlight", "VERB"): "stress",
-    ("claim", "VERB"): "argue",
-    ("state", "VERB"): "say",
     ("discuss", "VERB"): "cover",
-    ("address", "VERB"): "tackle",
     ("remain", "VERB"): "stay",
     ("focus", "VERB"): "center",
     ("explore", "VERB"): "examine",
     ("fall", "VERB"): "drop",
-    ("drop", "VERB"): "fall",
-    ("use", "VERB"): "employ",
-    ("face", "VERB"): "meet",
     ("pose", "VERB"): "present",
     ("shape", "VERB"): "mold",
-    ("drive", "VERB"): "fuel",
-    ("hold", "VERB"): "keep",
     # nouns
     ("student", "NOUN"): "learner",
     ("method", "NOUN"): "approach",
@@ -256,7 +233,6 @@ CURATED: dict[tuple[str, str], str] = {
     ("advantage", "NOUN"): "benefit",
     ("disadvantage", "NOUN"): "drawback",
     ("drawback", "NOUN"): "downside",
-    ("information", "NOUN"): "details",
     ("change", "NOUN"): "shift",
     ("role", "NOUN"): "part",
     ("challenge", "NOUN"): "obstacle",
@@ -264,7 +240,6 @@ CURATED: dict[tuple[str, str], str] = {
     ("impact", "NOUN"): "effect",
     ("finding", "NOUN"): "result",
     ("individual", "NOUN"): "person",
-    ("individuals", "NOUN"): "people",
     # adjectives
     ("important", "ADJ"): "key",
     ("small", "ADJ"): "little",
@@ -273,7 +248,6 @@ CURATED: dict[tuple[str, str], str] = {
     ("rare", "ADJ"): "uncommon",
     ("real", "ADJ"): "genuine",
     ("modern", "ADJ"): "current",
-    ("useful", "ADJ"): "handy",
     ("solid", "ADJ"): "reliable",
     # adverbs
     ("slowly", "ADV"): "gradually",
@@ -289,12 +263,11 @@ ACADEMIC_ONLY: dict[tuple[str, str], str] = {
     ("try", "VERB"): "attempt",
     ("buy", "VERB"): "purchase",
     ("put", "VERB"): "place",
-    ("grow", "VERB"): "expand",
     ("solve", "VERB"): "resolve",
     ("stay", "VERB"): "remain",
     ("choose", "VERB"): "select",
     ("offer", "VERB"): "provide",
-    ("way", "NOUN"): "approach",
+    ("use", "VERB"): "employ",
     ("result", "NOUN"): "finding",
     ("results", "NOUN"): "findings",
     ("people", "NOUN"): "individuals",
@@ -318,6 +291,7 @@ ACADEMIC_ONLY: dict[tuple[str, str], str] = {
 CASUAL_ONLY: dict[tuple[str, str], str] = {
     ("difficult", "ADJ"): "tough",
     ("big", "ADJ"): "huge",
+    ("useful", "ADJ"): "handy",
     ("very", "ADV"): "really",
     ("certainly", "ADV"): "definitely",
     ("thing", "NOUN"): "stuff",
@@ -478,6 +452,12 @@ def _tagged_spans(text):
     return list(zip(pos_tag([text[start:end] for start, end in spans]), spans))
 
 
+_DEGREE_WORDS = frozenset({
+    "most", "more", "very", "so", "too", "less", "least", "highly", "increasingly",
+    "extremely", "particularly", "especially", "quite", "rather", "fairly", "really",
+})
+
+
 def _synonyms(text: str, style: str, rng: random.Random, p: float,
               protected: set[str], changes: list) -> str:
     try:
@@ -493,14 +473,18 @@ def _synonyms(text: str, style: str, rng: random.Random, p: float,
     cursor = 0
     swapped = 0
     cap = max(1, round(len(tagged) * (0.05 + 0.25 * p)))
-    for (tok, penn), (start, end) in tagged:
+    for index, ((tok, penn), (start, end)) in enumerate(tagged):
         lower = tok.lower()
         upos = _PENN_TO_UPOS.get(penn)
+        graded = (upos == "ADJ" and index > 0
+                  and tagged[index - 1][0][0].lower() in _DEGREE_WORDS)
         if (
             tok.isalpha() and upos and penn not in {"NNP", "NNPS"} and len(lower) >= 3
             and lower not in STOPWORDS and lower not in protected
             and lower not in AI_WORDS and swapped < cap
             and not any(c.isupper() for c in tok[1:])
+            and not graded
+            and text[start - 1:start] != "-" and text[end:end + 1] != "-"
             and rng.random() < p
         ):
             lemma = (getLemma(lower, upos) or (lower,))[0]

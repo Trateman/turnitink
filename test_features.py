@@ -213,6 +213,30 @@ class HumanizerFeatureTests(unittest.TestCase):
         })[0]
         self.assertEqual(preposition, "The team decided on the schedule.")
 
+    def test_context_sensitive_words_are_not_swapped(self):
+        flags = {**self.BASE, "Synonym Swapping": True, "Synonym alignment": 100,
+                 "Phrase Rewriting": False, "Tighten wording": False, "Direct verbs": False}
+        for source in (
+            "The manual is prepared to support community training.",
+            "The information is available in the appendix.",
+            "Let the fish grow for six months.",
+            "The team will show participants how to fill the record sheets.",
+            "We need to think about the pond design.",
+            "Small-scale farmers grow fish in earthen ponds.",
+            "Please keep the records in the office.",
+            "The prices increase every year.",
+            "This can lead to higher yields.",
+            "We must cut the net carefully.",
+            "The project will create jobs for youth.",
+            "The biodiversity landscapes are mapped.",
+            "Major constraints facing fish farmers.",
+            "This is one of the most important factors.",
+        ):
+            self.assertEqual(humanize(source, 100, flags)[0], source)
+        self.assertIn("learner", humanize("The student started the method.", 100, flags)[0])
+        casual = {**flags, "Phrase Rewriting": True, "Tighten wording": True, "Direct verbs": True}
+        self.assertNotIn("fields", humanize("The biodiversity landscapes are mapped.", 100, casual)[0])
+
     def test_expanded_passive_support(self):
         flags = {"Seed": 0, "Wording": 0, "Tone": 0, "Sentence Fusion": False,
                  "Split sentences": False}
@@ -252,6 +276,45 @@ class DocumentFeatureTests(unittest.TestCase):
                 "We use the appendix method.",
             ],
         )
+
+    def test_word_reviews_whole_sentence_across_markers_and_formatting(self):
+        from docx import Document
+        from docx.oxml import OxmlElement
+        from docx.oxml.ns import qn
+
+        document = Document()
+        paragraph = document.add_paragraph()
+        paragraph.add_run("The catfish ")
+        italic = paragraph.add_run("Clarias gariepinus")
+        italic.italic = True
+        marker = OxmlElement("w:proofErr")
+        marker.set(qn("w:type"), "spellStart")
+        paragraph._p.insert(list(paragraph._p).index(italic._r) + 1, marker)
+        paragraph.add_run(", has become one of the most important species. It is hardy.")
+        source = io.BytesIO()
+        document.save(source)
+
+        seen = []
+
+        def rewrite(text):
+            seen.append(text)
+            revised = text.replace("most important", "most key")
+            return revised, Report(changes=["rewrite"] if revised != text else [])
+
+        zip_bytes, [result], _ = process_files([("paper.docx", source.getvalue())], rewrite)
+        self.assertIn(
+            "The catfish Clarias gariepinus, has become one of the most important species. It is hardy.",
+            seen,
+        )
+        self.assertFalse(any(chunk.lstrip().startswith(",") for chunk in seen))
+        with zipfile.ZipFile(io.BytesIO(zip_bytes)) as archive:
+            revised = Document(io.BytesIO(archive.read(result.output_name)))
+        self.assertEqual(
+            revised.paragraphs[0].text,
+            "The catfish Clarias gariepinus, has become one of the most key species. It is hardy.",
+        )
+        self.assertEqual([run.text for run in revised.paragraphs[0].runs if run.italic],
+                         ["Clarias gariepinus"])
 
     def test_corrupt_word_files_report_error_and_are_preserved(self):
         archive_input = io.BytesIO()

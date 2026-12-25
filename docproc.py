@@ -272,12 +272,31 @@ _BIBLIOGRAPHY_HEADING = re.compile(
 )
 
 
+_WORD_IGNORED_CHILDREN = frozenset(_WML + tag for tag in (
+    "proofErr", "bookmarkStart", "bookmarkEnd", "commentRangeStart", "commentRangeEnd",
+    "permStart", "permEnd", "moveFromRangeStart", "moveFromRangeEnd",
+    "moveToRangeStart", "moveToRangeEnd", "customXmlInsRangeStart", "customXmlInsRangeEnd",
+    "customXmlDelRangeStart", "customXmlDelRangeEnd", "customXmlMoveFromRangeStart",
+    "customXmlMoveFromRangeEnd", "customXmlMoveToRangeStart", "customXmlMoveToRangeEnd",
+))
+_WORD_IGNORED_RUN_CHILDREN = frozenset(_WML + tag for tag in (
+    "lastRenderedPageBreak", "rPrChange",
+))
+
+
 def _word_groups(paragraph, field_depth):
-    """Collect editable text spans without crossing fields, links, breaks or objects."""
+    """Collect editable text spans without crossing fields, links, breaks or objects.
+
+    Non-content markers (spell-check marks, bookmarks, comment ranges) and
+    layout-only nodes (lastRenderedPageBreak) do not end a span, so a sentence
+    split across formatting runs is reviewed as one piece of prose.
+    """
     groups = []
     group = []
     for run in paragraph:
         if run.tag != _WML + "r":
+            if run.tag in _WORD_IGNORED_CHILDREN:
+                continue
             if group:
                 groups.append(group)
                 group = []
@@ -286,6 +305,8 @@ def _word_groups(paragraph, field_depth):
         hidden = properties is not None and properties.find(_WML + "vanish") is not None
         for node in run:
             if node.tag == _WML + "rPr":
+                continue
+            if node.tag in _WORD_IGNORED_RUN_CHILDREN:
                 continue
             if node.tag == _WML + "t" and not field_depth and not hidden:
                 if node.text:

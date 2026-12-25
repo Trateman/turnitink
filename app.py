@@ -513,20 +513,22 @@ def page_remover():
         formats = [docproc.detect_format(u.name, u.getvalue()) for u in uploads]
         careful = False
         if any(fmt in {"DOCX", "ZIP archive"} for fmt in formats):
-            careful = st.radio(
+            mode = st.radio(
                 "Word editing mode",
-                ["Careful manuscript edit", "Standard rewrite"],
+                ["Standard rewrite", "Careful copyedit"],
                 horizontal=True,
-                help="Careful editing focuses on clarity and checks each proposed edit. "
-                     "Standard rewriting uses the writing style and intensity above.",
-            ) == "Careful manuscript edit"
+                help="Standard rewrite applies your writing style, intensity and advanced rules "
+                     "for full humanization. Careful copyedit is a light proofing pass that fixes "
+                     "only a short list of wordy phrases.",
+            )
+            careful = mode == "Careful copyedit"
             if careful:
-                st.caption("Word files use a focused copyedit with citation and figure checks. "
-                           "Choose Standard rewrite to apply your profile and advanced rules. "
-                           "Reference lists are left unchanged in both modes.")
+                st.caption("Careful copyedit is a light proofing pass: it fixes only a short list of "
+                           "wordy phrases and usually changes very little. Choose Standard rewrite "
+                           "for full humanization. Reference lists are left unchanged.")
             else:
-                st.caption("Word files use your writing style, intensity and advanced rules. "
-                           "Reference lists are left unchanged.")
+                st.caption("Standard rewrite applies your writing style, intensity and advanced rules "
+                           "to Word files. Reference lists are left unchanged.")
         upload_sig = (tuple(u.file_id for u in uploads), careful, settings)
         batch = st.session_state.get("doc_batch")
         if batch and (not uploads or batch[0] != upload_sig):
@@ -608,17 +610,29 @@ def page_remover():
                 st.error("Some files could not be processed and were preserved unchanged:\n"
                          + "\n".join(f"- {r.name}: {r.error}" for r in problems))
             if direct and revised:
-                st.success("Document humanized successfully!")
+                if careful:
+                    st.success("Document copyedited successfully!")
+                else:
+                    st.success("Document humanized successfully!")
             elif revised:
-                st.success(f"{revised} document / archive item(s) humanized successfully!")
+                st.success(f"{revised} document / archive item(s) processed successfully!")
             elif completed:
                 st.info("Review complete. No edits were applied.")
             else:
                 st.warning("No documents were humanized. See the breakdown below.")
             if direct and careful and word_review:
                 chunks_reviewed = sum(row["Chunks reviewed"] for row in word_review)
-                st.caption(f"Careful manuscript edit · {chunks_reviewed:,} chunks reviewed · "
+                paragraphs_reviewed = sum(row["Paragraphs reviewed"] for row in word_review)
+                paragraphs_revised = sum(row["Paragraphs revised"] for row in word_review)
+                st.caption(f"Careful copyedit · {chunks_reviewed:,} chunks reviewed · "
+                           f"{paragraphs_revised:,} of {paragraphs_reviewed:,} paragraphs revised · "
                            f"{total_changes:,} edits applied")
+                if not paragraphs_reviewed or paragraphs_revised / paragraphs_reviewed < 0.05:
+                    st.warning(
+                        "Careful copyedit is a light proofing pass and changed very little of this "
+                        "document. Switch Word editing mode to Standard rewrite, then click "
+                        "Revise again for full humanization."
+                    )
             if direct and completed:
                 result = results[0]
                 extension = "." + result.output_name.rsplit(".", 1)[-1]

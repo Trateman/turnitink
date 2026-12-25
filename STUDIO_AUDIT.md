@@ -29,9 +29,14 @@ independently tested. `docs/app.html` embeds a remote app. The demo in
   Removing the last upload clears the old batch. Drafts survive tool navigation
   within the session. Clear draft removes the associated report. A new revision
   replaces manual edits.
-- **Document safety:** Standard Word rewriting now skips reference sections as
-  well as Careful mode. Corrupt Word files and unreadable archives are preserved
-  and named in the interface instead of being passed through silently.
+- **Document safety:** Standard Word rewriting is the default and skips
+  reference sections, as does the optional Careful copyedit light pass. Corrupt
+  Word files and unreadable archives are preserved and named in the interface
+  instead of being passed through silently.
+- **Word span grouping:** Non-content markers (spell-check marks, bookmarks,
+  comment ranges) and layout-only page breaks no longer split a sentence into
+  fragments, so each sentence is reviewed as one piece of prose while links,
+  fields, breaks and objects still act as boundaries.
 - **Advanced controls:** Wording, Structure and Tone are independent strengths.
   Synonym alignment controls vocabulary swaps separately; phrase cleanup is
   split into cliché removal and wordy-phrase shortening. Protected terms can be
