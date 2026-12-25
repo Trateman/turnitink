@@ -1,6 +1,5 @@
 """TurnitInk writing studio, built with Streamlit."""
 
-import difflib
 import math
 import mimetypes
 import re
@@ -9,12 +8,13 @@ import unicodedata
 from collections import Counter
 
 import streamlit as st
+from review import revision_diff, writing_report
 
 st.set_page_config(
     page_title="TurnitInk — Writing Studio",
     page_icon="✒️",
     layout="wide",
-    initial_sidebar_state="collapsed",
+    initial_sidebar_state="auto",
 )
 
 
@@ -54,14 +54,11 @@ st.markdown(
 }
 .stAppDeployButton { display: none; }
 .studio-hero {
-    background: linear-gradient(120deg, #213041, #18212d 68%);
-    border: 1px solid #394554;
-    border-top: 2px solid #d9b674;
-    border-radius: 1rem;
-    padding: clamp(1rem, 2.5vw, 2rem) clamp(1.25rem, 4vw, 2.75rem);
+    border-bottom: 1px solid #405452;
+    padding: 0 0 1.3rem;
 }
 .studio-hero .eyebrow, .studio-brand {
-    color: #e7c585;
+    color: #79e3c0;
     font-size: .78rem;
     font-weight: 700;
     letter-spacing: .16em;
@@ -69,7 +66,7 @@ st.markdown(
 }
 .studio-hero h1 {
     color: #f5f1e9;
-    font: 500 clamp(2rem, 5vw, 3.65rem)/1.05 Georgia, serif;
+    font: 500 clamp(2rem, 4vw, 3rem)/1.05 Georgia, serif;
     letter-spacing: -.035em;
     margin: .55rem 0;
     padding: 0;
@@ -80,7 +77,16 @@ st.markdown(
     min-height: 2.75rem;
 }
 button[kind="primary"] { color: #161b22; }
-button:focus-visible, a:focus-visible { outline: 2px solid #e7c585; outline-offset: 2px; }
+button:focus-visible, a:focus-visible { outline: 2px solid #79e3c0; outline-offset: 2px; }
+.st-key-studio_editor textarea {
+    font: 1.1rem/1.7 Georgia, serif;
+    padding: 1.2rem;
+}
+[data-testid="stMetric"] {
+    background: #1b282a;
+    border-radius: .7rem;
+    padding: .8rem 1rem;
+}
 .st-key-studio_editor textarea:disabled {
     color: #f5f1e9;
     -webkit-text-fill-color: #f5f1e9;
@@ -91,7 +97,7 @@ button:focus-visible, a:focus-visible { outline: 2px solid #e7c585; outline-offs
     -webkit-text-fill-color: #adb8c6;
 }
 .revision-diff {
-    background: #1b2430;
+    background: #1b282a;
     border: 1px solid #394554;
     border-radius: .5rem;
     line-height: 1.65;
@@ -130,8 +136,17 @@ if "humanized_result" not in st.session_state:
 def _clear_all():
     st.session_state.original_text = ""
     st.session_state.humanized_result = ""
-    for key in ("last_source", "last_report", "last_stats", "last_elapsed"):
+    st.session_state.revision_text = ""
+    for key in ("last_source", "last_report", "last_elapsed", "last_settings", "analysis", "diff_cache"):
         st.session_state.pop(key, None)
+
+
+# Streamlit deletes widget values when navigating away from their page.
+for draft_key in list(st.session_state):
+    if draft_key.startswith("edit_rule_") or draft_key in {
+        "original_text", "revision_text", "protected_terms", "word_target", "keep_count", "style", "intensity"
+    }:
+        st.session_state[draft_key] = st.session_state[draft_key]
 
 # ----------------------------------------------------------------------------
 # Sidebar
@@ -140,7 +155,7 @@ with st.sidebar:
     st.markdown('<p class="studio-brand">✒ TurnitInk</p>', unsafe_allow_html=True)
     st.caption("Writing studio")
     nav = [
-        ("remover", "Humanizer"),
+        ("remover", "Writing desk"),
         ("code", "Code comments"),
         ("similarity", "Compare documents"),
         ("citation", "Citations"),
@@ -173,64 +188,40 @@ def _engine_humanize(text, intensity, flags, protected, style):
     return _load_engine()(text, intensity, flags, protected, style)
 
 
-def highlight_diff(original: str, revised: str) -> str:
-    """Colored inline diff: Modified=yellow, Added=green, Reordered=blue, pruned=red."""
-    import html as _html
-
-    ow, rw = original.split(), revised.split()
-    sm = difflib.SequenceMatcher(
-        None, [w.lower() for w in ow], [w.lower() for w in rw], autojunk=False
-    )
-    parts = []
-    for tag, i1, i2, j1, j2 in sm.get_opcodes():
-        out_chunk = _html.escape(" ".join(rw[j1:j2]))
-        in_chunk = _html.escape(" ".join(ow[i1:i2]))
-        if tag == "equal" and out_chunk:
-            parts.append(out_chunk)
-        elif tag == "replace" and out_chunk:
-            parts.append(f'<span class="hl-mod">{out_chunk}</span>')
-        elif tag == "insert" and out_chunk:
-            parts.append(f'<span class="hl-add">{out_chunk}</span>')
-        elif tag == "delete" and in_chunk:
-            parts.append(f'<span class="hl-del">{in_chunk}</span>')
-    html = " ".join(parts)
-    # Reordered: sentences present in both but at a different position -> blue
-    in_sents = [s.strip().lower() for s in re.split(r"(?<=[.!?])\s+", original) if s.strip()]
-    out_sents = [s.strip() for s in re.split(r"(?<=[.!?])\s+", revised) if s.strip()]
-    for idx, s in enumerate(out_sents):
-        low = s.lower()
-        if low in in_sents and in_sents.index(low) != idx:
-            esc = _html.escape(s)
-            if esc in html:  # fully-equal sentences appear verbatim in the html
-                html = html.replace(esc, f'<span class="hl-reo">{esc}</span>', 1)
-    return html
+def draft_count(text, target):
+    count = len(text.split())
+    label = f"{count:,} words · {len(text):,} characters"
+    if target:
+        label += f" · {abs(target-count):,} {'over limit' if count > target else 'remaining'}"
+    st.caption(label)
 
 
-def word_count(text: str) -> tuple[int, int]:
-    return len(text.split()), len(text)
-
-
-def rewrite_stats(before: str, after: str) -> dict:
-    """Match the original's result stats: % rewritten, sentences modified, pruned."""
-    bw = [w.lower() for w in before.split()]
-    aw = [w.lower() for w in after.split()]
-    sm = difflib.SequenceMatcher(None, bw, aw, autojunk=False)
-    changed = sum(max(i2 - i1, j2 - j1) for tag, i1, i2, j1, j2 in sm.get_opcodes() if tag != "equal")
-    bs = [s for s in re.split(r"(?<=[.!?])\s+", before) if s.strip()]
-    as_ = [s for s in re.split(r"(?<=[.!?])\s+", after) if s.strip()]
-    sm2 = difflib.SequenceMatcher(
-        None, [s.lower() for s in bs], [s.lower() for s in as_], autojunk=False
-    )
-    modified = sum(j2 - j1 for tag, _i1, _i2, j1, j2 in sm2.get_opcodes() if tag in ("replace", "insert"))
-    pruned = sum(i2 - i1 for tag, i1, i2, _j1, _j2 in sm2.get_opcodes() if tag == "delete")
-    return {
-        "pct": round(100 * changed / max(1, len(aw)), 1),
-        "changed_words": changed,
-        "total_words": len(aw),
-        "modified": modified,
-        "total_sents": len(as_),
-        "pruned": pruned,
-    }
+def show_report(original, revision):
+    options = {"Original draft": original}
+    if revision:
+        options["Revised draft"] = revision
+    source = st.radio("Analyze", list(options), horizontal=True)
+    text = options[source]
+    if not text.strip():
+        st.info("Add text in the editor to see your report.")
+        return
+    if st.button("Analyze writing", type="primary"):
+        _load_engine()
+        st.session_state.analysis = (text, writing_report(text))
+    saved = st.session_state.get("analysis")
+    if not saved or saved[0] != text:
+        return
+    columns = iter(st.columns(3))
+    lines = [source, ""]
+    for title, value in saved[1].items():
+        if isinstance(value, list):
+            with st.expander(f"{title} · {len(value)}", expanded=bool(value)):
+                st.text("\n\n".join(value) or "None found.")
+            lines.extend(["", title, *(value or ["None found."])])
+        else:
+            next(columns).metric(title, value)
+            lines.append(f"{title}: {value}")
+    st.download_button("Download writing report", "\n".join(lines), "writing-report.txt")
 
 
 # ----------------------------------------------------------------------------
@@ -254,27 +245,31 @@ def page_remover():
     st.markdown(
         """
 <div class="studio-hero">
-  <span class="eyebrow">TurnitInk / Writing Studio</span>
-  <h1>Polish your prose.</h1>
-  <p>Revise English text and documents. Review edits before you download.</p>
+  <span class="eyebrow">TurnitInk &nbsp; / &nbsp; Studio</span>
+  <h1>Writing desk</h1>
+  <p>Refine your draft, compare edits and make the final wording yours.</p>
 </div>
 """,
         unsafe_allow_html=True,
     )
     with st.container(key="studio_settings", border=True):
-        tone, strength = st.columns(2)
+        tone, strength, lock = st.columns([3, 4, 3])
         style_preset = tone.selectbox(
-            "Writing style", ["Conversational", "Academic", "Casual"],
+            "Writing style", ["Conversational", "Academic", "Casual"], key="style",
             help="Choose the tone for both pasted text and uploaded documents.",
         )
+        st.session_state.setdefault("intensity", 75)
         intensity = strength.slider(
-            "Rewrite intensity", 0, 100, 75,
+            "Rewrite intensity", 0, 100, key="intensity",
             help="Higher values make optional edits more frequent.",
         )
+        lock.toggle("Keep word count", key="keep_count",
+                    help="Skip automatic edits that change the number of whitespace-separated words in a line or Word chunk.")
 
     with st.expander("Advanced settings"):
         protected_raw = st.text_input(
             "Protected terms (comma-separated)",
+            key="protected_terms",
             placeholder="e.g. calibration, uncertainty",
             help="Terms and phrases to preserve during rewriting.",
         )
@@ -288,11 +283,17 @@ def page_remover():
         flags = {}
         for i, name in enumerate(toggle_names):
             with cols[i % 3]:
-                flags[name] = st.toggle(name, value=True)
+                label = {"N-Gram Chain Breaking": "Simplify dashes", "Clause & Word Reorder": "Vary sentence structure",
+                         "Discourse Rotation": "Add closing phrases"}.get(name, name)
+                rule_key = f"edit_rule_{i}"
+                st.session_state.setdefault(rule_key, name not in {"Transition Injection", "Discourse Rotation"})
+                flags[name] = st.toggle(label, key=rule_key)
 
+    flags["Keep word count"] = st.session_state.keep_count
     protected = protected_raw.split(",") if protected_raw else []
     style_key = style_preset.lower()
-    tab_direct, tab_doc = st.tabs(["Direct text", "Document / Batch ZIP"])
+    settings = (style_key, intensity, protected_raw, tuple(flags.items()))
+    tab_direct, tab_doc, tab_report = st.tabs(["Direct text", "Documents & ZIP", "Writing report"])
 
     with tab_direct:
         with st.container(key="studio_editor"):
@@ -301,14 +302,14 @@ def page_remover():
             original = st.text_area(
                 "Original draft",
                 key="original_text",
-                height=260,
+                height=320,
                 placeholder="Paste or type the English text you’d like to revise.",
             )
-            w, ch = word_count(original)
-            st.caption(f"{w:,} words · {ch:,} characters")
+            target = st.session_state.get("word_target", 0)
+            draft_count(original, target)
             b1, b2 = st.columns(2)
             with b1:
-                run = st.button("Humanize text", type="primary", use_container_width=True)
+                run = st.button("Revise draft", type="primary", use_container_width=True)
             with b2:
                 st.button("Clear draft", use_container_width=True, on_click=_clear_all,
                           disabled=not (original or st.session_state.humanized_result))
@@ -323,39 +324,44 @@ def page_remover():
                     st.session_state.humanized_result = result
                     st.session_state.last_source = original
                     st.session_state.last_report = rep
-                    st.session_state.last_stats = rewrite_stats(original, result)
+                    st.session_state.last_settings = settings
+                    st.session_state.revision_text = result
         with ta_right:
-            result = st.session_state.humanized_result
-            stats = st.session_state.get("last_stats")
-            st.text_area(
-                "Revised draft", value=result, height=260, disabled=True,
-                placeholder="Your revision will appear here after you humanize your draft.",
+            generated = st.session_state.humanized_result
+            result = st.text_area(
+                "Revised draft", key="revision_text", height=320, disabled=not generated,
+                placeholder="Your revision will appear here. Edit it before downloading.",
             )
-            if result:
-                hw, hc = word_count(result)
-                st.caption(f"{hw:,} words · {hc:,} characters")
+            if generated:
+                draft_count(result, target)
                 st.download_button("Download revised text", result, "turnitink-revision.txt",
-                                   mime="text/plain", use_container_width=True)
-                if original != st.session_state.get("last_source", original):
-                    st.info("Your draft has changed. Humanize again to update the revision.")
-                if stats and st.toggle("Highlight changes"):
-                    st.caption("Yellow: modified · Green: added · Blue: reordered · Strikethrough: removed")
-                    st.markdown(
-                        '<div class="revision-diff">'
-                        + highlight_diff(st.session_state.get("last_source", original), result)
-                        + "</div>", unsafe_allow_html=True,
-                    )
+                                   mime="text/plain", use_container_width=True, disabled=not result.strip())
+                if result != generated:
+                    st.button("Undo manual edits", on_click=st.session_state.update,
+                              args=({"revision_text": generated},))
+                if original != st.session_state.last_source or settings != st.session_state.last_settings:
+                    st.info("Draft or settings changed. The revision is from your previous run.")
             else:
                 st.caption("Review and download your revised draft here.")
 
+        st.number_input("Word limit for both drafts (0 = no limit)", min_value=0, step=1, key="word_target")
         rep = st.session_state.get("last_report")
-        if result and rep and rep.after and stats:
+        if result and rep and rep.after:
             st.markdown("#### Revision summary")
+            pair = (st.session_state.last_source, result)
+            cached = st.session_state.get("diff_cache")
+            if not cached or cached[0] != pair:
+                st.session_state.diff_cache = (pair, revision_diff(*pair))
+            markup, pct = st.session_state.diff_cache[1]
             s1, s2, s3 = st.columns(3)
-            s1.metric("Edits applied", len(rep.changes))
-            s2.metric("Elapsed time", f"{st.session_state.get('last_elapsed', 0):.2f}s")
-            s3.metric("Words revised", f"{stats['pct']}%")
-            with st.expander("Transformation details"):
+            s1.metric("Automatic edits", len(rep.changes))
+            s2.metric("Word count change", f"{len(result.split()) - len(st.session_state.last_source.split()):+,}")
+            s3.metric("Words revised", f"{pct}%")
+            if st.toggle("Highlight changes"):
+                st.caption("Compared with the submitted draft · Underline: added · Strikethrough: removed")
+                st.html('<div class="revision-diff">' + markup + "</div>")
+            with st.expander("Automatic editing details"):
+                st.caption(f"Before manual edits · {st.session_state.last_elapsed:.2f}s")
                 b, a = rep.before, rep.after
                 m1, m2, m3, m4 = st.columns(4)
                 m1.metric("Sentences", a.get("sentences", 0),
@@ -374,6 +380,10 @@ def page_remover():
                 if rep.changes:
                     st.caption("Changes applied:")
                     st.markdown("\n".join(f"- {c}" for c in rep.changes[:40]))
+
+    with tab_report:
+        st.caption("Review sentence lengths and up to ten repeated openings and phrases. Counts describe your writing, not authorship.")
+        show_report(original, result)
 
     with tab_doc:
         import docproc
@@ -402,7 +412,7 @@ def page_remover():
             if careful:
                 st.caption("Word files use a focused copyedit with checks for citations, figures and qualifiers. "
                            "Bibliographies are left intact.")
-        upload_sig = (tuple(u.file_id for u in uploads), careful)
+        upload_sig = (tuple(u.file_id for u in uploads), careful, settings)
         batch = st.session_state.get("doc_batch")
         if batch and batch[0] != upload_sig:
             del st.session_state.doc_batch
@@ -417,11 +427,11 @@ def page_remover():
                 st.text(f"{u.name} · {fmt}")
 
             if done:
-                btn_label = "Re-process & Humanize Document" if single else "Re-process & Humanize Documents"
+                btn_label = "Revise again"
             elif single:
-                btn_label = "Process & Humanize Document"
+                btn_label = "Revise document"
             else:
-                btn_label = f"Process & Humanize All {len(uploads)} Documents"
+                btn_label = f"Revise {len(uploads)} documents"
             with st.container(key="studio_document_actions"):
                 process_col, clear_col = st.columns([2, 1])
                 process = process_col.button(btn_label, type="primary", use_container_width=True)
@@ -432,13 +442,19 @@ def page_remover():
                 st.rerun()
 
             if process:
+                engine = _load_engine()
+
                 def _hz(text):
-                    return _engine_humanize(text, intensity, flags, protected, style_key)
+                    return engine(text, intensity, flags, protected, style_key)
 
                 def _copyedit_word(text):
-                    _load_engine()  # Ensure sentence-tokenizer data is ready.
-                    from humanizer import copyedit_manuscript
-                    return copyedit_manuscript(text, protected)
+                    from humanizer import Report, copyedit_manuscript
+                    if not intensity:
+                        return text, Report()
+                    edited, report = copyedit_manuscript(text, protected)
+                    if flags["Keep word count"] and len(edited.split()) != len(text.split()):
+                        return text, Report()
+                    return edited, report
 
                 prog = st.progress(0.0, text="Processing document(s)... Please wait...")
 
@@ -516,9 +532,12 @@ def page_remover():
                         "Word’s page count can change when it lays out the revised text."
                     )
                     st.dataframe(word_review, hide_index=True, use_container_width=True)
-            preview = next((r for r in results if r.preview_before), None)
-            if preview:
+            previews = [r for r in results if r.preview_before]
+            if previews:
                 with st.expander("Preview document changes"):
+                    index = st.selectbox("Preview file", range(len(previews)),
+                                         format_func=lambda i: f"{i + 1}. {previews[i].name}")
+                    preview = previews[index]
                     pc1, pc2 = st.columns(2)
                     pc1.markdown("**Before**")
                     pc1.code(preview.preview_before, language=None)

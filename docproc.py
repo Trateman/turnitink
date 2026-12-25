@@ -223,16 +223,22 @@ def _do_xlsx(name: str, blob: bytes, humanize, sink, progress=None):
     wb = load_workbook(io.BytesIO(blob), rich_text=True, keep_vba=_ext(name) in {"xlsm", "xltm"})
     cells = []
     for ws in wb.worksheets:
-        for row in ws.iter_rows():
-            for cell in row:
-                if (isinstance(cell.value, str) and _looks_prose(cell.value)
-                        and not cell.value.lstrip().startswith("=")):
-                    cells.append(cell)
+        # iter_rows creates every missing cell in the bounding rectangle.
+        # A distant formatted cell can otherwise exhaust memory on sparse sheets.
+        for cell in ws._cells.values():
+            if (isinstance(cell.value, str) and _looks_prose(cell.value)
+                    and not cell.value.lstrip().startswith("=")):
+                cells.append(cell)
     total = len(cells)
     words = sum(len(c.value.split()) for c in cells)
+    before, after = [], []
     for i, cell in enumerate(cells):
         h, rep = humanize(cell.value)
         if h != cell.value:
+            if len(before) < 5:
+                label = f"{cell.parent.title}!{cell.coordinate}: "
+                before.append(label + cell.value[:300])
+                after.append(label + h[:300])
             sink.append(rep)
             cell.value = h
         if progress:
@@ -241,7 +247,7 @@ def _do_xlsx(name: str, blob: bytes, humanize, sink, progress=None):
         return blob, words, "", ""
     buf = io.BytesIO()
     wb.save(buf)
-    return buf.getvalue(), words, "", ""
+    return buf.getvalue(), words, "\n".join(before), "\n".join(after)
 
 
 _WORD_CONTENT_TYPES = {
@@ -581,7 +587,6 @@ def process_files(uploads, humanize, progress=None, *, word_copyedit=None):
     Returns (zip_bytes, results:list[FileResult], total_changes:int).
     """
     results: list[FileResult] = []
-    sink: list = []
     out_buf = io.BytesIO()
     processed: list[tuple[str, bytes]] = []
     paths = set()
@@ -632,7 +637,6 @@ def process_files(uploads, humanize, progress=None, *, word_copyedit=None):
             results.append(FileResult(label, b"", status=f"Preserved (error: {exc})",
                                       untouched=True))
             return
-        sink.extend(file_reports)
         if coverage and not any(part.reviewed for part in coverage.values()):
             store(arc, blob)
             results.append(FileResult(label, b"", words, status="No editable prose found",
@@ -688,5 +692,5 @@ def process_files(uploads, humanize, progress=None, *, word_copyedit=None):
         for arc, data in processed:
             zout.writestr(arc, data)
 
-    total_changes = sum(len(r.changes) for r in sink)
+    total_changes = sum(r.changes for r in results)
     return out_buf.getvalue(), results, total_changes

@@ -15,8 +15,10 @@ Open <http://localhost:8501>.
 
 ## Features
 
-- **Direct text:** Writing styles, intensity, protected terms, highlighted
-  changes, and a plain-text download.
+- **Direct text:** Writing styles, intensity, protected terms, word limits,
+  editable revisions, highlighted changes, and a plain-text download.
+- **Writing report:** Review repeated phrases, sentence openings and long
+  sentences in either draft. Download the findings as text.
 - **Word:** Careful manuscript mode, formatting-aware edits, and a coverage
   report for the body, tables, headers, footers, and notes.
 - **Document and ZIP uploads:** Text, Markdown, LaTeX, spreadsheets, and
@@ -29,9 +31,11 @@ Open <http://localhost:8501>.
   exact phrase overlap.
 
 For details and format limits, see [How TurnitInk Works](HOW_IT_WORKS.md).
+See the [studio review](STUDIO_AUDIT.md) for a feature comparison and audit.
 
 ## Verify
 
 ```powershell
 python -X utf8 test_docproc.py
+python -X utf8 -m unittest test_review
 ```

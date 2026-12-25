@@ -688,49 +688,65 @@ def humanize(
     style: str = "conversational",
 ) -> tuple[str, Report]:
     """Return (humanized_text, report). Style: conversational | academic | casual."""
-    rng = random.Random()  # fresh variant on every run, like the original
-    p = max(0.05, min(1.0, intensity / 100.0))
-    protected_set = {t.strip().lower() for t in (protected or []) if t.strip()}
     rep = Report(before=signals(text))
-
-    work = re.sub(r"\s+", " ", text).strip()
-    if not work:
+    if intensity <= 0 or not text.strip():
+        rep.after = rep.before.copy()
         return text, rep
+    rng = random.Random()
+    p = min(1.0, intensity / 100.0)
+    protected_set = {t.strip().lower() for t in (protected or []) if t.strip()}
+    anchors = _manuscript_anchor_pattern(protected)
+    parts = []
+    for line in text.splitlines(keepends=True):
+        body = line.strip()
+        if not body:
+            parts.append(line)
+            continue
+        edits = []
+        revised = _rewrite_line(body, flags, style, rng, p, protected_set, edits)
+        if anchors.findall(body) != anchors.findall(revised):
+            revised, checked = copyedit_manuscript(body, protected, rewrite=flags.get("Phrase Rewriting", True))
+            edits = checked.changes
+        if not revised or (flags.get("Keep word count") and len(body.split()) != len(revised.split())):
+            revised = body
+        if revised != body:
+            rep.changes.extend(edits)
+        parts.append(line.replace(body, revised, 1))
+    result = "".join(parts)
+    rep.after = signals(result)
+    return result, rep
+
+
+def _rewrite_line(text, flags, style, rng, p, protected_set, changes):
+    work = re.sub(r"\s+", " ", text)
 
     if flags.get("Phrase Rewriting", True):
-        work = _ai_phrase_cleanup(work, rep.changes)
+        work = _ai_phrase_cleanup(work, changes)
     if flags.get("Contractions Swapping", True):
-        work = _contractions(work, style, rng, p, rep.changes)
+        work = _contractions(work, style, rng, p, changes)
     if flags.get("Synonym Swapping", True):
-        work = _synonyms(work, style, rng, p, protected_set, rep.changes)
+        work = _synonyms(work, style, rng, p, protected_set, changes)
     if flags.get("Determiner Swapping", True):
-        work = _determiners(work, rng, p, rep.changes)
+        work = _determiners(work, rng, p, changes)
     if flags.get("N-Gram Chain Breaking", True):
-        work = _strip_dashes(work, rng, p, rep.changes)
+        work = _strip_dashes(work, rng, p, changes)
     if flags.get("Relative-Clause Trim", True):
-        work = _trim_relatives(work, rng, p, rep.changes)
+        work = _trim_relatives(work, rng, p, changes)
 
     sents = _sentences(_mask_abbrevs(work))
     sents = _fuse_split(
         sents,
         fuse=flags.get("Sentence Fusion", True),
         split=flags.get("Clause & Word Reorder", True),
-        rng=rng, p=p, changes=rep.changes,
+        rng=rng, p=p, changes=changes,
     )
     if flags.get("Transition Injection", True):
-        sents = [_inject_transition(s, style, rng, p, rep.changes) for s in sents]
+        sents = [_inject_transition(s, style, rng, p, changes) for s in sents]
     if flags.get("Discourse Rotation", True):
-        sents = [_inject_end_marker(s, style, rng, p, rep.changes) for s in sents]
+        sents = [_inject_end_marker(s, style, rng, p, changes) for s in sents]
     if flags.get("Clause & Word Reorder", True):
-        sents = _vary_openers(sents, rng, p, rep.changes)
-
-    result = _unmask_abbrevs(_polish(" ".join(sents)))
-    anchors = _manuscript_anchor_pattern(protected)
-    if anchors.findall(text) != anchors.findall(result):
-        result, checked = copyedit_manuscript(text, protected, rewrite=flags.get("Phrase Rewriting", True))
-        rep.changes = checked.changes
-    rep.after = signals(result)
-    return result, rep
+        sents = _vary_openers(sents, rng, p, changes)
+    return _unmask_abbrevs(_polish(" ".join(sents)))
 
 
 # These edits target wording and obvious repetition without swapping technical
@@ -800,6 +816,7 @@ def copyedit_manuscript(
     report = Report()
     result = []
     cursor = 0
+    first_span = 0
 
     for masked in _sentences(_mask_abbrevs(text)):
         sentence = _unmask_abbrevs(masked)
@@ -811,9 +828,10 @@ def copyedit_manuscript(
         parts = []
         proposed = []
         last = 0
-        for left, right in spans:
-            if right <= start:
-                continue
+        while first_span < len(spans) and spans[first_span][1] <= start:
+            first_span += 1
+        for index in range(first_span, len(spans)):
+            left, right = spans[index]
             if left >= end:
                 break
             local_start = max(0, left - start)

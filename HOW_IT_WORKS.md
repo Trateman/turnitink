@@ -1,7 +1,7 @@
 # How TurnitInk Works
 
 TurnitInk is a rules-based editor for English text. Start in **Direct text**
-for a draft, or use **Document / Batch ZIP** to keep the original file format.
+for a draft, or use **Documents & ZIP** to keep the original file format.
 Review the output for meaning before using it.
 
 ## Editing text
@@ -13,9 +13,19 @@ source punctuation and spacing when making token-level substitutions. If a
 revision would change a protected phrase, citation, figure, URL, or quotation
 the editor recognises, it falls back to a conservative copyedit.
 
-After processing, **Highlight changes** compares the result with the exact draft
+Set intensity to zero to skip edits. **Keep word count** rejects automatic
+revisions that change the whitespace-separated word count of an edited line or
+careful Word chunk. **Word limit** tracks the target for pasted drafts without
+truncating anything. Manual edits can change the count.
+
+Edit the revised draft directly or choose **Undo manual edits** to restore
+the automatic version. **Highlight changes** compares the result with the exact draft
 that was edited. The revision summary shows text changes and execution time.
 These measures describe edits; they do not predict third-party detector results.
+
+In **Writing report**, select either draft and choose **Analyze writing**.
+The report treats line breaks as boundaries, counts repeated three-word
+phrases within sentences, and lists sentences longer than 30 words.
 
 ## Editing documents
 
