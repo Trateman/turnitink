@@ -669,14 +669,26 @@ def page_remover():
             previews = [r for r in results if r.preview_before]
             if previews:
                 with st.expander("Preview document changes"):
-                    index = st.selectbox("Preview file", range(len(previews)),
-                                         format_func=lambda i: f"{i + 1}. {previews[i].name}")
-                    preview = previews[index]
-                    pc1, pc2 = st.columns(2)
-                    pc1.markdown("**Before**")
-                    pc1.code(preview.preview_before, language=None)
-                    pc2.markdown("**After**")
-                    pc2.code(preview.preview_after, language=None)
+                     index = st.selectbox("Preview file", range(len(previews)),
+                                          format_func=lambda i: f"{i + 1}. {previews[i].name}")
+                     preview = previews[index]
+                     pc1, pc2 = st.columns(2)
+                     pc1.text_area(
+                         "Before",
+                         preview.preview_before,
+                         height=560,
+                         disabled=True,
+                         label_visibility="visible",
+                         key=f"preview_before_{index}",
+                     )
+                     pc2.text_area(
+                         "After",
+                         preview.preview_after,
+                         height=560,
+                         disabled=True,
+                         label_visibility="visible",
+                         key=f"preview_after_{index}",
+                     )
             with st.expander("Processing summary"):
                 m1, m2, m3 = st.columns(3)
                 m1.metric("Total Transformations Applied", total_changes)
