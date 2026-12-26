@@ -49,6 +49,7 @@ class WordCoverage:
     reviewed: int = 0
     revised: int = 0
     chunks: int = 0
+    excluded: int = 0
 
 
 @dataclass
@@ -415,6 +416,7 @@ def _do_docx(name, blob, humanize, sink, progress=None, coverage=None, protect_b
                           re.match(r"appendix(?:\s+[a-z\d])?(?:[:.\s]|$)", title)):
                         in_bibliography = False
                     if in_bibliography:
+                        counts.excluded += 1
                         continue
                 editable = []
                 for nodes, text in zip(groups, group_texts):
@@ -423,6 +425,11 @@ def _do_docx(name, blob, humanize, sink, progress=None, coverage=None, protect_b
                         editable.append((nodes, text, chunks))
                 if editable:
                     paragraphs.append((path, counts, editable))
+                else:
+                    # The paragraph was still scanned. It contains only
+                    # layout, fields, hidden/protected text, a heading, or
+                    # too little prose to rewrite safely.
+                    counts.excluded += 1
 
         changed_parts = set()
         total = sum(_eligible_word_chunk(chunk) for _, _, groups in paragraphs

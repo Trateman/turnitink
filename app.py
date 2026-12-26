@@ -613,6 +613,7 @@ def page_remover():
             word_review = [
                 {"File": result.name, "Document area": label, "Paragraphs inspected": counts.scanned,
                  "Paragraphs reviewed": counts.reviewed, "Paragraphs revised": counts.revised,
+                 "Paragraphs protected/non-prose": counts.excluded,
                  "Chunks reviewed": counts.chunks}
                 for result in results for label, counts in getattr(result, "coverage", {}).items()
             ]
@@ -672,11 +673,25 @@ def page_remover():
             if word_review:
                 with st.expander("Word document coverage", expanded=direct):
                     st.caption(
-                        "TurnitInk inspects the document’s text areas in full. Reviewed paragraphs "
-                        "contain eligible prose; revised paragraphs received at least one edit. "
-                        "Word’s page count can change when it lays out the revised text."
+                        "Every paragraph in the document body, tables, headers, footers and notes "
+                        "is scanned. Eligible prose chunks are reviewed word-by-word. Protected "
+                        "references, fields, hidden text, headings, layout-only paragraphs and "
+                        "very short non-prose are counted as protected/non-prose rather than "
+                        "silently skipped. Word’s page count can change when it lays out revised text."
                     )
                     st.dataframe(word_review, hide_index=True, width="stretch")
+                if direct and formats[0] == "DOCX":
+                    scanned = sum(row["Paragraphs inspected"] for row in word_review)
+                    reviewed = sum(row["Paragraphs reviewed"] for row in word_review)
+                    revised_paragraphs = sum(row["Paragraphs revised"] for row in word_review)
+                    excluded = sum(row["Paragraphs protected/non-prose"] for row in word_review)
+                    chunks = sum(row["Chunks reviewed"] for row in word_review)
+                    st.success(
+                        f"Exhaustive Word review complete: {scanned:,} paragraphs scanned, "
+                        f"{reviewed:,} prose paragraphs and {chunks:,} prose chunks checked, "
+                        f"{revised_paragraphs:,} paragraphs revised. "
+                        f"{excluded:,} protected/non-prose paragraphs were left unchanged."
+                    )
             previews = [r for r in results if r.preview_before]
             if previews:
                 with st.expander("Preview document changes"):

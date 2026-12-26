@@ -81,15 +81,17 @@ phrases within sentences, and lists sentences longer than 30 words.
 ## Editing documents
 
 - **Word:** **Standard rewrite** is the default, applying the writing style,
-  intensity and advanced rules. It checks eligible prose in the body, including
-  nested tables, as well as headers, footers, and notes, and reports how many
-  paragraphs and chunks were inspected and revised. Word controls automatic
-  pagination, so the report does not estimate page counts. **Careful copyedit**
-  is a light proofing pass that fixes only a short list of wordy phrases; if it
-  changes under 5% of reviewed paragraphs the app says so and points back to
-  Standard rewrite. Reference lists (References, Bibliography, Works Cited,
-  Literature Cited, or bibliography/reference paragraph styles) are left
-  unchanged in both modes.
+  intensity and advanced rules. It scans every paragraph in the body, including
+  nested tables, as well as headers, footers, footnotes and endnotes. Eligible
+  prose is checked word-by-word and the coverage report shows paragraphs
+  scanned, prose paragraphs/chunks checked, paragraphs revised, and protected
+  or non-prose paragraphs left unchanged. Word controls automatic pagination,
+  so page numbers cannot be known reliably until Word lays out the revised
+  file. **Careful copyedit** is a light proofing pass that fixes only a short
+  list of wordy phrases; if it changes under 5% of reviewed paragraphs the app
+  says so and points back to Standard rewrite. Reference lists (References,
+  Bibliography, Works Cited, Literature Cited, or bibliography/reference
+  paragraph styles) are left unchanged in both modes.
 - **Markdown and LaTeX:** TurnitInk conservatively edits prose, preserving
   Markdown front matter, fenced code, and syntax-rich lines, and recognising
   common LaTeX commands, maths, and literal environments.

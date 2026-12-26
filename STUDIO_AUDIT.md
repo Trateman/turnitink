@@ -37,6 +37,11 @@ independently tested. `docs/app.html` embeds a remote app. The demo in
   comment ranges) and layout-only page breaks no longer split a sentence into
   fragments, so each sentence is reviewed as one piece of prose while links,
   fields, breaks and objects still act as boundaries.
+- **Word completeness:** Every paragraph in supported Word text parts is
+  scanned. The interface reports the full scan, eligible prose chunks checked,
+  revisions applied, and protected/non-prose paragraphs intentionally left
+  unchanged. DOCX pagination is layout-dependent, so a true page count is
+  only available after Word renders the output.
 - **Advanced controls:** Wording, Structure and Tone are independent strengths.
   Synonym alignment controls vocabulary swaps separately; phrase cleanup is
   split into cliché removal and wordy-phrase shortening. Protected terms can be
