@@ -510,7 +510,13 @@ def page_remover():
             accept_multiple_files=True,
             key=f"doc_upload_{st.session_state.get('doc_upload_version', 0)}",
         )
-        formats = [docproc.detect_format(u.name, u.getvalue()) for u in uploads]
+        # Read each upload once per Streamlit rerun. Large DOCX files can be
+        # tens of megabytes, and repeatedly calling getvalue() makes the
+        # selection and processing flow look stalled while copying the same
+        # buffer several times.
+        upload_payload = [(u.name, u.getvalue()) for u in uploads]
+        formats = [docproc.detect_format(name, blob)
+                   for name, blob in upload_payload]
         careful = False
         if any(fmt in {"DOCX", "ZIP archive"} for fmt in formats):
             mode = st.radio(
@@ -541,8 +547,14 @@ def page_remover():
             single = len(uploads) == 1
             status = "Results ready" if done else "Ready to process"
             st.caption(f"{len(uploads)} {'file' if single else 'files'} selected · {status}")
-            for u, fmt in zip(uploads, formats):
-                st.text(f"{u.name} · {fmt}")
+            for (name, blob), fmt in zip(upload_payload, formats):
+                st.text(f"{name} · {fmt}")
+                if len(blob) >= 10 * 1024 * 1024:
+                    st.caption(
+                        f"Large file selected ({len(blob) / (1024 * 1024):.1f} MB). "
+                        "The upload is complete when the filename appears above; "
+                        "processing starts after you click Revise document."
+                    )
 
             if done:
                 btn_label = "Revise again"
@@ -581,9 +593,8 @@ def page_remover():
                                   text=f"[{i + 1}/{n}] {fname}: {stage}...")
 
                 t0 = time.perf_counter()
-                payload = [(u.name, u.getvalue()) for u in uploads]
                 zip_bytes, results, total_changes = docproc.process_files(
-                    payload, _hz, progress=_file_progress,
+                    upload_payload, _hz, progress=_file_progress,
                     word_copyedit=_copyedit_word if careful else None,
                 )
                 elapsed = time.perf_counter() - t0
