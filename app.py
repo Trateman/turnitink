@@ -690,7 +690,8 @@ def page_remover():
                         f"Exhaustive Word review complete: {scanned:,} paragraphs scanned, "
                         f"{reviewed:,} prose paragraphs and {chunks:,} prose chunks checked, "
                         f"{revised_paragraphs:,} paragraphs revised. "
-                        f"{excluded:,} protected/non-prose paragraphs were left unchanged."
+                        f"{excluded:,} protected/non-prose paragraphs were left unchanged. "
+                        "The revised DOCX package passed its integrity check."
                     )
             previews = [r for r in results if r.preview_before]
             if previews:

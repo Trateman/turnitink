@@ -377,6 +377,25 @@ def _update_word_runs(nodes, before, after):
                 node.set(_XML_SPACE, "preserve")
 
 
+def _validate_docx_package(blob):
+    """Fail closed if rebuilding a DOCX produced a damaged package."""
+    from lxml import etree
+
+    with zipfile.ZipFile(io.BytesIO(blob)) as archive:
+        if archive.testzip() is not None:
+            raise ValueError("revised Word package contains a damaged ZIP member")
+        names = set(archive.namelist())
+        required = {"[Content_Types].xml", "word/document.xml"}
+        if not required.issubset(names):
+            raise ValueError("revised Word package is missing required content")
+        for name in names:
+            if name.endswith((".xml", ".rels")):
+                try:
+                    etree.fromstring(archive.read(name))
+                except (etree.XMLSyntaxError, KeyError) as exc:
+                    raise ValueError(f"revised Word package has invalid XML: {name}") from exc
+
+
 def _do_docx(name, blob, humanize, sink, progress=None, coverage=None, protect_bibliography=False):
     from docx.oxml import parse_xml
     from lxml.etree import tostring
@@ -466,9 +485,11 @@ def _do_docx(name, blob, humanize, sink, progress=None, coverage=None, protect_b
                 data = (tostring(roots[entry.filename], encoding="UTF-8", xml_declaration=True)
                         if entry.filename in changed_parts else source.read(entry))
                 archive.writestr(entry, data)
+        rebuilt = output.getvalue()
+        _validate_docx_package(rebuilt)
 
     examples = [previews[i] for i in sorted({0, len(previews) // 2, len(previews) - 1})]
-    return output.getvalue(), words, "\n\n".join(p[0] for p in examples), "\n\n".join(p[1] for p in examples)
+    return rebuilt, words, "\n\n".join(p[0] for p in examples), "\n\n".join(p[1] for p in examples)
 
 
 def _eligible_word_chunk(text):

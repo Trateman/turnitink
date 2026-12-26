@@ -339,6 +339,25 @@ class DocumentFeatureTests(unittest.TestCase):
             self.assertEqual(archive.read("broken.docx"), b"still not a zip")
             self.assertIn(b"use", archive.read("bundle.zip/good.txt"))
 
+    def test_revised_word_package_is_validated(self):
+        from docx import Document
+
+        document = Document()
+        document.add_paragraph("The project utilized a useful method.")
+        source = io.BytesIO()
+        document.save(source)
+
+        zip_bytes, [result], _ = process_files(
+            [("verified.docx", source.getvalue())],
+            lambda text: (text.replace("utilized", "used"), Report(changes=["rewrite"])),
+        )
+        self.assertFalse(result.untouched)
+        with zipfile.ZipFile(io.BytesIO(zip_bytes)) as archive:
+            output = archive.read(result.output_name)
+        with zipfile.ZipFile(io.BytesIO(output)) as archive:
+            self.assertIn("word/document.xml", archive.namelist())
+            self.assertIsNone(archive.testzip())
+
 
 if __name__ == "__main__":
     unittest.main()
