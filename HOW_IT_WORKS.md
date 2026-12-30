@@ -74,6 +74,11 @@ the automatic version. **Highlight changes** compares the result with the exact 
 that was edited. The revision summary shows text changes and execution time.
 These measures describe edits; they do not predict third-party detector results.
 
+TurnitInk is a writing and editing tool, not a way to disguise AI-written work
+or defeat an AI detector. Detector scores are probabilistic and can be wrong.
+Use the edits as a starting point, check each change for accuracy, and add your
+own examples, evidence and citations before submitting.
+
 In **Writing report**, select either draft and choose **Analyze writing**.
 The report treats line breaks as boundaries, counts repeated three-word
 phrases within sentences, and lists sentences longer than 30 words.

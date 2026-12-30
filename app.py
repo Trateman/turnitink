@@ -37,6 +37,11 @@ REPO = "https://github.com/trateman/turnitink"
 DOCS = REPO + "/blob/main/HOW_IT_WORKS.md"
 ISSUES = REPO + "/issues"
 DEV_GH = "https://github.com/trateman"
+AUTHORSHIP_NOTE = (
+    "These edits improve clarity, wording and structure. They are not a way to "
+    "disguise AI-written work or guarantee the result of any AI detector. Review "
+    "every edit and add your own evidence, examples and citations."
+)
 
 # ----------------------------------------------------------------------------
 # Custom CSS
@@ -468,6 +473,7 @@ def page_remover():
             s1.metric("Automatic edits", len(rep.changes))
             s2.metric("Word count change", f"{len(result.split()) - len(st.session_state.last_source.split()):+,}")
             s3.metric("Words revised", f"{pct}%")
+            st.caption(AUTHORSHIP_NOTE)
             if st.toggle("Highlight changes"):
                 st.caption("Compared with the submitted draft · Underline: added · Strikethrough: removed")
                 st.html('<div class="revision-diff">' + markup + "</div>")
@@ -621,6 +627,7 @@ def page_remover():
             if problems:
                 st.error("Some files could not be processed and were preserved unchanged:\n"
                          + "\n".join(f"- {r.name}: {r.error}" for r in problems))
+            st.caption(AUTHORSHIP_NOTE)
             if direct and revised:
                 if careful:
                     st.success("Document copyedited successfully!")

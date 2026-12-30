@@ -278,6 +278,8 @@ class StudioButtonTests(unittest.TestCase):
         button(at, "Revise document").click().run()
         self.assertFalse(at.exception)
         self.assertTrue(any("Document humanized successfully!" in item.value for item in at.success))
+        self.assertTrue(any("not a way to disguise AI-written work" in item.value
+                            for item in at.caption))
         batch = at.session_state["doc_batch"]
         with zipfile.ZipFile(io.BytesIO(batch[2])) as archive:
             revised = Document(io.BytesIO(archive.read(batch[3][0].output_name)))

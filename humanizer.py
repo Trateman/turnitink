@@ -3,13 +3,13 @@
 Independent re-implementation. Multi-pass, grammar-safe transformations:
 
 1.  Normalize whitespace
-2.  AI-phrase cleanup        (removes detector-bait clichés — always thorough)
+2.  Formulaic-phrase cleanup  (replaces generic clichés with plainer wording)
 3.  Contraction swap         (style-aware: academic expands, others contract)
 4.  Curated synonym swap     (POS-aware, lemminflect-inflected, hand-safe pairs)
 5.  Determiner variation     (number-safe: only before singular nouns)
 6.  Sentence fusion / split  (burstiness; neutral connectors only)
 7.  Transition injection     (additive transitions only — no false contrast)
-8.  Opener variation         (rotates repeated sentence openings)
+8.  Repetition reporting     (Writing report flags repeated openings and phrases)
 9.  Polish                   (a/an agreement, capitalization, spacing — always on)
 10. Relative-clause trim     ("that was collected" -> "collected")
     + semicolon splitting & proper-noun guards in fusion/transition passes
@@ -39,7 +39,7 @@ from lemminflect import getInflection, getLemma
 # Lexicons
 # ---------------------------------------------------------------------------
 
-# Classic AI-detector bait → plainer alternatives (longest match wins).
+# Generic, formulaic phrases → plainer alternatives (longest match wins).
 AI_PHRASES = {
     "it is important to note that": "note that",
     "it's important to note that": "note that",
